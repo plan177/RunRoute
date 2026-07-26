@@ -182,8 +182,98 @@ async def process_due_reminders_once(bot) -> int:
     return sent_count
 
 
+def _format_lobby_notification_message(payload: dict) -> str:
+    """Format a lobby_created notification message."""
+    organizer_name = payload.get("organizer_display_name") or "Пользователь"
+    title = payload.get("title", "")
+    starts_at_raw = payload.get("starts_at", "")
+    if starts_at_raw:
+        from datetime import datetime as _dt
+        starts_at = _dt.fromisoformat(starts_at_raw).astimezone(timezone.utc)
+        time_str = starts_at.strftime("%d.%m.%Y %H:%M UTC")
+    else:
+        time_str = ""
+
+    lines = [
+        "🏃 Новая совместная пробежка",
+        "",
+        f"{organizer_name} создал пробежку «{title}»",
+    ]
+
+    if time_str:
+        lines.append(f"Начало: {time_str}")
+
+    city = payload.get("city", "")
+    if city:
+        lines.append(f"Город: {city}")
+
+    area_label = payload.get("area_label", "")
+    if area_label:
+        lines.append(f"Район: {area_label}")
+
+    distance_m = payload.get("distance_m")
+    if distance_m is not None:
+        lines.append(f"Дистанция: {distance_m / 1000:.1f} км")
+
+    return "\n".join(lines)
+
+
+async def process_due_lobby_notifications_once(bot) -> int:
+    """Process one batch of pending lobby notification deliveries.
+
+    Returns the number of messages sent.
+    """
+    from backend.lobby_notifications import (
+        recover_stale_lobby_processing, fetch_pending_lobby_deliveries,
+        verify_lobby_delivery_valid, mark_lobby_delivery_sent,
+        mark_lobby_delivery_skipped, mark_lobby_delivery_failed,
+    )
+
+    await recover_stale_lobby_processing()
+
+    pending = await fetch_pending_lobby_deliveries()
+    sent_count = 0
+
+    for delivery in pending:
+        valid = await verify_lobby_delivery_valid(delivery["id"])
+        if valid is None:
+            await mark_lobby_delivery_skipped(delivery["id"])
+            continue
+
+        telegram_user_id = valid["telegram_user_id"]
+        payload = delivery["payload"]
+        if isinstance(payload, str):
+            import json
+            payload = json.loads(payload)
+
+        text = _format_lobby_notification_message(payload)
+        keyboard = [
+            [InlineKeyboardButton(
+                "Открыть RunRoute",
+                web_app=WebAppInfo(url=WEB_APP_URL),
+            )]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        try:
+            await bot.send_message(
+                chat_id=telegram_user_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+            await mark_lobby_delivery_sent(delivery["id"])
+            sent_count += 1
+        except Exception as e:
+            error_code = _classify_send_error(e)
+            logger.error("Failed to send lobby notification action=send_lobby_notification error_type=%s",
+                         type(e).__name__)
+            await mark_lobby_delivery_failed(delivery["id"], error_code)
+
+    return sent_count
+
+
 async def reminder_worker(app):
-    """Background coroutine that sends due reminders.
+    """Background coroutine that sends due reminders and lobby notifications.
 
     Runs alongside Telegram polling in the same process.
     """
@@ -196,6 +286,14 @@ async def reminder_worker(app):
                 raise
             except Exception as exc:
                 logger.error("Reminder worker iteration failed action=worker_tick error_type=%s",
+                             type(exc).__name__)
+
+            try:
+                await process_due_lobby_notifications_once(app.bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Lobby notification worker iteration failed action=lobby_notification_tick error_type=%s",
                              type(exc).__name__)
 
             await asyncio.sleep(WORKER_INTERVAL_SECONDS)

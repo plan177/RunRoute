@@ -7,6 +7,7 @@ from typing import Optional
 from uuid import UUID
 
 from .database import get_db_pool
+from .lobby_notifications import create_lobby_created_event, create_deliveries_for_subscribers
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +206,29 @@ async def create_lobby(
                 lobby_row["id"],
                 organizer_id,
             )
+
+            org_display_name = await conn.fetchval(
+                "SELECT display_name FROM public.profiles WHERE user_id = $1",
+                organizer_id,
+            )
+
+            event_id = await create_lobby_created_event(
+                conn,
+                lobby_id=lobby_row["id"],
+                organizer_display_name=org_display_name,
+                title=title,
+                starts_at=starts_at,
+                city=city,
+                area_label=area_label,
+                distance_m=distance_m,
+            )
+
+            if event_id is not None:
+                await create_deliveries_for_subscribers(
+                    conn,
+                    event_id=event_id,
+                    organizer_id=organizer_id,
+                )
 
             lobby = dict(lobby_row)
             lobby["participant_count"] = 1
