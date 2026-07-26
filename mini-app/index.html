@@ -194,13 +194,17 @@
                         </svg>
                         Старт
                     </button>
+                    <button id="track-pause-btn" class="btn-track-start hidden">
+                        Пауза
+                    </button>
                     <button id="track-stop-btn" class="btn-track-stop hidden">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <rect x="6" y="6" width="12" height="12" rx="2"/>
                         </svg>
-                        Стоп
+                        Завершить
                     </button>
                 </div>
+                <div id="track-warning" class="track-warning hidden"></div>
             </div>
 
             <div class="action-buttons">
@@ -345,6 +349,18 @@
                 <button id="confirm-yes" class="modal-btn primary">Да</button>
                 <button id="confirm-middle" class="modal-btn secondary hidden"></button>
                 <button id="confirm-no" class="modal-btn secondary">Нет</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="tracking-recovery-modal" class="modal-overlay hidden">
+        <div class="modal-card">
+            <p class="modal-text">Найдена незавершённая пробежка</p>
+            <p id="tracking-recovery-summary" class="modal-hint"></p>
+            <div class="modal-actions">
+                <button id="tracking-recovery-continue" class="modal-btn primary">Продолжить</button>
+                <button id="tracking-recovery-finish" class="modal-btn secondary">Завершить</button>
+                <button id="tracking-recovery-delete" class="modal-btn danger">Удалить</button>
             </div>
         </div>
     </div>
@@ -811,6 +827,7 @@
     <script src="lobby-controller.js"></script>
     <script src="public-profile-lobbies.js"></script>
     <script src="directory-controller.js"></script>
+    <script src="tracking-session.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

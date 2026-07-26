@@ -10,15 +10,9 @@ let selectedLapDist = 100; // 100, 200, 400
 
 // === Live Tracking ===
 let tracking = false;
-let trackingWatchId = null;
-let trackingPoints = [];
-let trackingPolyline = null;
 let trackingMarker = null;
-let trackingLastValid = null;
-const TRACK_MIN_DIST_M = 5;
-const TRACK_MAX_SPEED_KMH = 20;
-const TRACK_SMOOTH_N = 3;
-const TRACK_MAX_ACCURACY_M = 50;
+let trackingController = null;
+let trackingSegmentLayers = [];
 
 // init moved to bottom of file
 
@@ -142,7 +136,8 @@ function initRouteMode() {
         if (!plan.modeChanged) return;
 
         if (plan.stopTracking) {
-            stopTracking();
+            const stopped = await stopTracking();
+            if (!stopped) return;
             // stopTracking may synchronously create currentRoute from recorded points
             plan = getModeTransitionPlan({
                 previousMode: routeMode,
@@ -1251,25 +1246,36 @@ function showRouteButtons(mode) {
 
 function displayRoute(route) {
     if (routeLayer) map.removeLayer(routeLayer);
-    const pts = route.points.map(p => [p.lat, p.lng]);
-    const segments = [];
-    const segSize = Math.max(1, Math.floor(pts.length / 20));
-    for (let i = 0; i < pts.length - 1; i += segSize) {
-        const chunk = pts.slice(i, i + segSize + 1);
-        if (chunk.length < 2) continue;
-        const t = i / (pts.length - 1);
-        const r = Math.round(57 + t * (0 - 57));
-        const g = Math.round(255 + t * (212 - 255));
-        const b = Math.round(20 + t * (255 - 20));
-        segments.push(L.polyline(chunk, {
-            color: `rgb(${r},${g},${b})`,
-            weight: 4,
-            opacity: 0.9
-        }));
+    const routeSegments = Array.isArray(route.segments) && route.segments.length
+        ? route.segments : [route.points];
+    const allPoints = routeSegments.flat();
+    const layers = [];
+    let renderedPointIndex = 0;
+    const totalPoints = Math.max(1, allPoints.length);
+    for (const routeSegment of routeSegments) {
+        const pts = routeSegment.map(p => [p.lat, p.lng]);
+        const segSize = Math.max(1, Math.floor(pts.length / 20));
+        for (let i = 0; i < pts.length - 1; i += segSize) {
+            const chunk = pts.slice(i, i + segSize + 1);
+            if (chunk.length < 2) continue;
+            const t = renderedPointIndex / totalPoints;
+            const r = Math.round(57 + t * (0 - 57));
+            const g = Math.round(255 + t * (212 - 255));
+            const b = Math.round(20 + t * (255 - 20));
+            layers.push(L.polyline(chunk, {
+                color: `rgb(${r},${g},${b})`,
+                weight: 4,
+                opacity: 0.9
+            }));
+            renderedPointIndex += chunk.length - 1;
+        }
     }
-    routeLayer = L.layerGroup(segments).addTo(map);
-    const bounds = L.latLngBounds(pts);
-    map.fitBounds(bounds, { padding: [40, 40] });
+    routeLayer = L.layerGroup(layers).addTo(map);
+    const boundsPoints = allPoints.map(p => [p.lat, p.lng]);
+    if (boundsPoints.length) {
+        const bounds = L.latLngBounds(boundsPoints);
+        map.fitBounds(bounds, { padding: [40, 40] });
+    }
 
     document.getElementById('route-distance').textContent = route.distance_km.toFixed(2) + ' км';
     const accEl = document.getElementById('route-accuracy');
@@ -1447,127 +1453,191 @@ function showToast(msg) {
     setTimeout(() => el.classList.add('hidden'), 2500);
 }
 
-// === Live Tracking ===
+// === Reliable Live Tracking ===
 
-function startTracking() {
-    if (!navigator.geolocation) {
-        alert('Геолокация не поддерживается');
-        return;
-    }
-
-    tracking = true;
-    trackingPoints = [];
-    trackingLastValid = null;
-
-    if (trackingPolyline) { map.removeLayer(trackingPolyline); trackingPolyline = null; }
-
-    document.getElementById('track-start-btn').classList.add('hidden');
-    document.getElementById('track-stop-btn').classList.remove('hidden');
-
-    trackingWatchId = navigator.geolocation.watchPosition(
-        pos => onTrackingPosition(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.timestamp),
-        err => {
-            console.warn('Tracking GPS error:', err.message);
-            const status = document.getElementById('track-status');
-            if (status) {
-                status.textContent = 'GPS недоступен. Проверьте разрешения.';
-                status.className = 'track-status error';
-            }
-        },
-        { enableHighAccuracy: true, maximumAge: 1000 }
-    );
+function trackingStatusLabel(status) {
+    return {
+        active: 'Запись идёт',
+        paused: 'Запись на паузе',
+        interrupted: 'Запись была прервана системой'
+    }[status] || 'GPS-трекинг маршрута';
 }
 
-function stopTracking() {
-    tracking = false;
-    if (trackingWatchId !== null) {
-        navigator.geolocation.clearWatch(trackingWatchId);
-        trackingWatchId = null;
-    }
+function formatTrackingElapsed(milliseconds) {
+    const seconds = Math.floor(milliseconds / 1000);
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const rest = seconds % 60;
+    return [hours, minutes, rest].map(value => String(value).padStart(2, '0')).join(':');
+}
 
+function clearTrackingLayers() {
+    for (const layer of trackingSegmentLayers) map.removeLayer(layer);
+    trackingSegmentLayers = [];
     if (trackingMarker) { map.removeLayer(trackingMarker); trackingMarker = null; }
-    if (trackingPolyline) { map.removeLayer(trackingPolyline); trackingPolyline = null; }
+}
 
-    document.getElementById('track-start-btn').classList.remove('hidden');
-    document.getElementById('track-stop-btn').classList.add('hidden');
+function renderTrackingSegments(session) {
+    clearTrackingLayers();
+    for (const segment of session.segments) {
+        if (segment.length >= 2) {
+            trackingSegmentLayers.push(L.polyline(
+                segment.map(point => [point.lat, point.lng]),
+                { color: '#39FF14', weight: 4, opacity: 0.9 }
+            ).addTo(map));
+        }
+    }
+    const points = RunRouteTracking.flattenSegments(session.segments);
+    const last = points[points.length - 1];
+    if (last) {
+        trackingMarker = L.circleMarker([last.lat, last.lng], {
+            radius: 8, color: '#39FF14', fillColor: '#39FF14',
+            fillOpacity: 0.5, weight: 2
+        }).addTo(map);
+        map.setView([last.lat, last.lng], map.getZoom());
+    }
+}
 
-    if (trackingPoints.length < 2) {
-        alert('Недостаточно точек для маршрута');
+function renderTrackingSession(session) {
+    tracking = !!session;
+    const start = document.getElementById('track-start-btn');
+    const pause = document.getElementById('track-pause-btn');
+    const finish = document.getElementById('track-stop-btn');
+    start.classList.toggle('hidden', !!session);
+    pause.classList.toggle('hidden', !session);
+    finish.classList.toggle('hidden', !session);
+    if (!session) {
+        document.getElementById('track-status').textContent = 'GPS-трекинг маршрута в реальном времени';
+        clearTrackingLayers();
         return;
     }
+    pause.textContent = session.status === 'active' ? 'Пауза' : 'Продолжить';
+    renderTrackingSegments(session);
+    updateTrackingStats();
+}
 
-    const totalDist = haversineArr(trackingPoints);
-    currentRoute = {
-        points: trackingPoints,
-        distance_km: totalDist,
-        accuracy: 0,
-        gpx: makeGPX(trackingPoints, 'Live Track ' + totalDist.toFixed(1) + 'km')
+function updateTrackingStats() {
+    const session = trackingController && trackingController.session;
+    if (!session) return;
+    const elapsed = RunRouteTracking.elapsedMs(session, Date.now());
+    const distance = RunRouteTracking.sessionDistanceKm(session);
+    const breaks = session.interruptionCount > 0
+        ? ' · системных разрывов: ' + session.interruptionCount : '';
+    document.getElementById('track-status').textContent =
+        trackingStatusLabel(session.status) + ' · ' +
+        formatTrackingElapsed(elapsed) + ' · ' + distance.toFixed(2) + ' км' + breaks;
+}
+
+function showTrackingWarning(message) {
+    const warning = document.getElementById('track-warning');
+    warning.textContent = message;
+    warning.classList.remove('hidden');
+}
+
+function handleTrackingGpsError(code) {
+    const messages = {
+        permission_denied: 'Нет разрешения на геолокацию. Разрешите доступ и нажмите «Продолжить».',
+        position_unavailable: 'GPS временно недоступен. Уже записанные точки сохранены.',
+        timeout: 'GPS не ответил вовремя. Можно повторить попытку.',
+        unsupported: 'Геолокация не поддерживается этим устройством.',
+        unknown: 'GPS временно недоступен. Уже записанные точки сохранены.'
     };
+    showTrackingWarning(messages[code] || messages.unknown);
+}
+
+async function startTracking() {
+    if (trackingController.session) {
+        showTrackingRecoveryModal();
+        return;
+    }
+    await trackingController.start();
+}
+
+async function toggleTrackingPause() {
+    const session = trackingController.session;
+    if (!session) return;
+    if (session.status === 'active') await trackingController.pause();
+    else await trackingController.resume();
+}
+
+async function stopTracking() {
+    const route = await trackingController.finish();
+    if (!route) {
+        showTrackingWarning('Недостаточно GPS-точек. Сессия сохранена; продолжите запись или удалите её.');
+        return false;
+    }
+    if (routeMode !== 'track') {
+        document.querySelector('.mode-btn[data-mode="track"]').click();
+    }
+    currentRoute = route;
+    clearTrackingLayers();
     displayRoute(currentRoute);
     showRouteButtons('track');
+    return true;
 }
 
-function onTrackingPosition(lat, lng, accuracy, timestamp) {
-    if (!tracking) return;
-
-    if (accuracy > TRACK_MAX_ACCURACY_M) {
-        console.warn('GPS point rejected: accuracy', accuracy, 'm >', TRACK_MAX_ACCURACY_M, 'm');
-        return;
-    }
-
-    const point = { lat, lng, time: timestamp || Date.now(), accuracy };
-
-    if (trackingLastValid) {
-        if (timestamp && trackingLastValid.time && timestamp <= trackingLastValid.time) {
-            console.warn('GPS point rejected: timestamp not advancing');
-            return;
-        }
-
-        const dist = haversine(trackingLastValid.lat, trackingLastValid.lng, lat, lng);
-        const timeMs = timestamp && trackingLastValid.time ? timestamp - trackingLastValid.time : Date.now() - trackingLastValid.time;
-        const timeSec = timeMs / 1000;
-        if (timeSec > 0) {
-            const speedKmh = (dist / timeSec) * 3600;
-            if (speedKmh > TRACK_MAX_SPEED_KMH) {
-                console.warn('GPS point rejected: speed', speedKmh.toFixed(1), 'km/h >', TRACK_MAX_SPEED_KMH, 'km/h');
-                return;
-            }
-        }
-        if (dist * 1000 < TRACK_MIN_DIST_M) return;
-    }
-
-    const smoothed = smoothPoint(point);
-    trackingLastValid = { lat: smoothed.lat, lng: smoothed.lng, time: point.time, accuracy: point.accuracy };
-    trackingPoints.push(smoothed);
-
-    if (trackingPolyline) map.removeLayer(trackingPolyline);
-    trackingPolyline = L.polyline(
-        trackingPoints.map(p => [p.lat, p.lng]),
-        { color: '#39FF14', weight: 4, opacity: 0.9 }
-    ).addTo(map);
-
-    if (!trackingMarker) {
-        trackingMarker = L.circleMarker([smoothed.lat, smoothed.lng], {
-            radius: 8,
-            color: '#39FF14',
-            fillColor: '#39FF14',
-            fillOpacity: 0.5,
-            weight: 2
-        }).addTo(map);
-    } else {
-        trackingMarker.setLatLng([smoothed.lat, smoothed.lng]);
-    }
-
-    map.setView([smoothed.lat, smoothed.lng], map.getZoom());
+function showTrackingRecoveryModal() {
+    const session = trackingController.session;
+    if (!session) return;
+    const summary = document.getElementById('tracking-recovery-summary');
+    summary.textContent = trackingStatusLabel(session.status) + ' · ' +
+        RunRouteTracking.sessionDistanceKm(session).toFixed(2) + ' км';
+    document.getElementById('tracking-recovery-modal').classList.remove('hidden');
 }
 
-function smoothPoint(point) {
-    if (trackingPoints.length < TRACK_SMOOTH_N) return point;
-    const recent = trackingPoints.slice(-TRACK_SMOOTH_N);
-    recent.push(point);
-    const avgLat = recent.reduce((s, p) => s + p.lat, 0) / recent.length;
-    const avgLng = recent.reduce((s, p) => s + p.lng, 0) / recent.length;
-    return { lat: avgLat, lng: avgLng, time: point.time, accuracy: point.accuracy };
+function hideTrackingRecoveryModal() {
+    document.getElementById('tracking-recovery-modal').classList.add('hidden');
+}
+
+async function continueRecoveredTracking() {
+    hideTrackingRecoveryModal();
+    if (routeMode !== 'track') {
+        document.querySelector('.mode-btn[data-mode="track"]').click();
+    }
+    if (trackingController.session.status !== 'active') await trackingController.resume();
+}
+
+async function deleteRecoveredTracking() {
+    const confirmed = await showConfirmModal('Удалить незавершённую пробежку?');
+    if (confirmed !== 'yes') return;
+    await trackingController.delete();
+    hideTrackingRecoveryModal();
+    clearTrackingLayers();
+}
+
+async function initTracking() {
+    const store = RunRouteTracking.createIndexedDbStore();
+    trackingController = new RunRouteTracking.TrackingController({
+        store,
+        geolocation: navigator.geolocation || null,
+        wakeLock: navigator.wakeLock || null,
+        visibility: () => document.visibilityState,
+        onChange: renderTrackingSession,
+        onWarning: () => showTrackingWarning(
+            'Чтобы запись не прерывалась, не блокируйте экран'
+        ),
+        onGpsError: handleTrackingGpsError
+    });
+    document.getElementById('track-start-btn').addEventListener('click', startTracking);
+    document.getElementById('track-pause-btn').addEventListener('click', toggleTrackingPause);
+    document.getElementById('track-stop-btn').addEventListener('click', stopTracking);
+    document.getElementById('tracking-recovery-continue').addEventListener('click', continueRecoveredTracking);
+    document.getElementById('tracking-recovery-finish').addEventListener('click', async () => {
+        if (await stopTracking()) hideTrackingRecoveryModal();
+    });
+    document.getElementById('tracking-recovery-delete').addEventListener('click', deleteRecoveredTracking);
+    document.addEventListener('visibilitychange', () => {
+        trackingController.handleVisibility(document.visibilityState);
+    });
+    window.addEventListener('pageshow', () => trackingController.handlePageShow());
+    window.addEventListener('beforeunload', () => trackingController.flush());
+    setInterval(updateTrackingStats, 1000);
+    try {
+        const restored = await trackingController.restore();
+        if (restored) showTrackingRecoveryModal();
+    } catch (_) {
+        showTrackingWarning('Не удалось восстановить запись. Можно начать новую пробежку.');
+    }
 }
 
 // === Feedback ===
@@ -2987,7 +3057,6 @@ document.addEventListener('DOMContentLoaded', () => {
     initLobby();
     initRunners();
     loadCurrentUser();
-    document.getElementById('track-start-btn').addEventListener('click', startTracking);
-    document.getElementById('track-stop-btn').addEventListener('click', stopTracking);
+    initTracking();
     updateUIForMode();
 });

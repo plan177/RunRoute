@@ -620,6 +620,13 @@ body {
     flex-shrink: 0;
 }
 
+.track-warning {
+    margin-top: 8px;
+    color: #FFD166;
+    font-size: 13px;
+    line-height: 1.35;
+}
+
 .btn-primary {
     width: 100%;
     display: flex;
