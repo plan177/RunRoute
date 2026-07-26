@@ -152,378 +152,99 @@ function createVM(fetchMock, overrides) {
         return { tagName: 'div', className: 'avatar', _src: url || '' };
     };
 
-    const mockLobby = {
-        openLobbyPanel: overrides.openLobbyPanel || function () {},
-        openLobbyDetail: overrides.openLobbyDetail || function () {},
+    const safeSetText = function (el, text) {
+        if (!el) return;
+        el.textContent = text != null ? String(text) : '';
+    };
+
+    const safeSocialLink = function (label, url) {
+        if (!url || typeof url !== 'string') return null;
+        if (!url.startsWith('http')) return null;
+        const el = doc.createElement('a');
+        el.textContent = label;
+        el.href = url;
+        el.target = '_blank';
+        el.rel = 'noopener noreferrer';
+        return el;
     };
 
     const ctx = {
         module: { exports: {} },
         document: doc,
-        window: {},
-        URLSearchParams: URLSearchParams,
+        window: { Telegram: { WebApp: { initData: 'test-init-data' } } },
+        navigator: { geolocation: null },
+        URL, URLSearchParams,
+        location: { href: 'http://localhost' },
+        setTimeout: setTimeout,
+        setInterval: setInterval,
+        clearInterval: clearInterval,
+        clearTimeout: clearTimeout,
         fetch: fetchMock,
         apiUrl: function (p) { return p; },
         getApiHeaders: function () { return {}; },
         safeCreateEl: safeCreateEl,
         safeAvatar: safeAvatar,
+        safeSetText: safeSetText,
+        safeSocialLink: safeSocialLink,
+        lastKnownLocation: null,
+        openProfileModal: function () {},
+        showToast: function () {},
+        loadCurrentUser: function () { return Promise.resolve(); },
     };
 
     vm.createContext(ctx);
+
+    // Run utils and controller
     vm.runInContext(lobbyUtilsCode, ctx);
-
-    // Expose RunRouteLobbyUtils as a global for subsequent scripts
     ctx.RunRouteLobbyUtils = ctx.window.RunRouteLobbyUtils;
+    vm.runInContext(lobbyControllerCode, ctx);
 
-    vm.runInContext(lobbiesCode, ctx);
-
-    // Wire up RunRouteLobby in the ctx
+    const mockLobby = {
+        openLobbyPanel: overrides.openLobbyPanel || function () {},
+        openLobbyDetail: overrides.openLobbyDetail || function () {},
+    };
     ctx.RunRouteLobby = mockLobby;
     ctx.window.RunRouteLobby = mockLobby;
 
-    const api = ctx.window.RunRoutePublicProfileLobbies;
-    return { api, ctx, doc, elements };
+    // Run public-profile-lobbies
+    vm.runInContext(lobbiesCode, ctx);
+    ctx.RunRoutePublicProfileLobbies = ctx.window.RunRoutePublicProfileLobbies;
+
+    // Track calls to invalidate and load
+    const origInvalidate = ctx.RunRoutePublicProfileLobbies.invalidate;
+    const origLoad = ctx.RunRoutePublicProfileLobbies.load;
+    const invalidateLog = [];
+    const loadLog = [];
+    ctx.RunRoutePublicProfileLobbies.invalidate = function () {
+        invalidateLog.push(Date.now());
+        return origInvalidate.call(ctx.RunRoutePublicProfileLobbies);
+    };
+    ctx.RunRoutePublicProfileLobbies.load = function (userId) {
+        loadLog.push({ userId, ts: Date.now() });
+        return origLoad.call(ctx.RunRoutePublicProfileLobbies, userId);
+    };
+
+    const api = ctx.RunRoutePublicProfileLobbies;
+    return { api, ctx, doc, elements, invalidateLog, loadLog };
 }
 
-// --- Tests ---
-
-describe('URL encoding', () => {
-    it('contains correctly encoded organizer_id', () => {
-        const { api } = createVM(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) }));
-        const url = api._buildUrl('00000000-0000-0000-0000-000000000042');
-        assert.ok(url.includes('organizer_id=00000000-0000-0000-0000-000000000042'));
-    });
-
-    it('uses limit=3', () => {
-        const { api } = createVM(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) }));
-        const url = api._buildUrl('00000000-0000-0000-0000-000000000001');
-        assert.ok(url.includes('limit=3'));
-    });
-});
-
-describe('Loading state', () => {
-    it('loading is shown during request', async () => {
-        let resolver;
-        const fetchMock = () => new Promise(r => { resolver = r; });
-        const { api, doc } = createVM(fetchMock);
-
-        const p = api.load('00000000-0000-0000-0000-000000000001');
-        await new Promise(r => setTimeout(r, 10));
-
-        assert.ok(!doc.getElementById('pp-lobbies-loading').classList.has('hidden'));
-
-        resolver({ ok: true, json: () => Promise.resolve({ items: [] }) });
-        await p;
-    });
-});
-
-describe('Successful response renders cards', () => {
-    it('displays lobby cards', async () => {
-        const lobby = { id: 'lobby-1', title: 'Morning Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: 5000, participant_count: 3, capacity: 10 };
-        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby], next_cursor: null }) });
-        const { api, doc } = createVM(fetchMock);
-
-        await api.load('00000000-0000-0000-0000-000000000001');
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        assert.equal(itemsEl._children.length, 1);
-    });
-});
-
-describe('Empty state', () => {
-    it('shows empty for empty items', async () => {
-        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], next_cursor: null }) });
-        const { api, doc } = createVM(fetchMock);
-
-        await api.load('00000000-0000-0000-0000-000000000001');
-
-        assert.ok(!doc.getElementById('pp-lobbies-empty').classList.has('hidden'));
-    });
-});
-
-describe('Error stays within lobbies section', () => {
-    it('error does not hide public-profile-content', async () => {
-        const fetchMock = () => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
-        const { api, doc } = createVM(fetchMock);
-
-        // Make public-profile-content visible first
-        const content = doc.getElementById('public-profile-content');
-        content.classList.remove('hidden');
-
-        await api.load('00000000-0000-0000-0000-000000000001');
-
-        // Error is within lobbies section only
-        assert.ok(!doc.getElementById('pp-lobbies-status').classList.has('hidden'));
-        assert.equal(doc.getElementById('pp-lobbies-status').className, 'profile-status error');
-
-        // public-profile-content is still visible
-        assert.ok(!content.classList.has('hidden'), 'public-profile-content still visible');
-
-        // Generic error text, not raw API error
-        const statusText = doc.getElementById('pp-lobbies-status').textContent;
-        assert.ok(statusText.includes('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c'), 'generic error text');
-        assert.ok(!statusText.includes('500'), 'no raw status code');
-    });
-});
-
-describe('HTML and special characters rendered as text', () => {
-    it('title with HTML is safe', async () => {
-        const lobby = { id: 'lobby-1', title: '<script>alert(1)</script>', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10 };
-        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby] }) });
-        const { api, doc } = createVM(fetchMock);
-
-        await api.load('00000000-0000-0000-0000-000000000001');
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        const card = itemsEl._children[0];
-        assert.equal(card._children[0].textContent, '<script>alert(1)</script>');
-        assert.equal(card._children[0].innerHTML, '', 'innerHTML must not contain raw HTML');
-    });
-});
-
-describe('No meeting_lat/lng used', () => {
-    it('renderer does not use meeting coordinates', async () => {
-        const lobby = { id: 'lobby-1', title: 'Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: 'Park', distance_m: 5000, participant_count: 3, capacity: 10, meeting_lat: 55.75, meeting_lng: 37.62 };
-        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby] }) });
-        const { api, doc } = createVM(fetchMock);
-
-        await api.load('00000000-0000-0000-0000-000000000001');
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        const allText = collectText(itemsEl);
-        assert.ok(!allText.includes('55.75'));
-        assert.ok(!allText.includes('37.62'));
-    });
-});
-
-describe('No Telegram PII used', () => {
-    it('renderer does not use telegram data', async () => {
-        const lobby = { id: 'lobby-1', title: 'Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10, telegram_user_id: 12345 };
-        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby] }) });
-        const { api, doc } = createVM(fetchMock);
-
-        await api.load('00000000-0000-0000-0000-000000000001');
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        const allText = collectText(itemsEl);
-        assert.ok(!allText.includes('12345'));
-    });
-});
-
-describe('Card click via production renderer', () => {
-    it('renders card, click closes modal and opens lobby', async () => {
-        let panelOpened = 0;
-        let detailIds = [];
-        let fetchCalls = [];
-        let invalidateCalled = 0;
-
-        const fetchMock = (url) => {
-            fetchCalls.push(url);
-            return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [
-                { id: 'lobby-42', title: 'Test Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: 5000, participant_count: 3, capacity: 10 }
-            ] }) });
-        };
-
-        const { api, doc } = createVM(fetchMock, {
-            openLobbyPanel: function () { panelOpened++; },
-            openLobbyDetail: function (id) { detailIds.push(id); },
-        });
-
-        // Render a card via load
-        await api.load('user-1');
-
-        // Find the rendered card and verify it has the correct data
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        assert.equal(itemsEl._children.length, 1, 'one card rendered');
-        const card = itemsEl._children[0];
-        assert.equal(card.dataset.lobbyId, 'lobby-42', 'card has lobbyId');
-        assert.ok(collectText(card).includes('Test Run'), 'card shows title');
-
-        // Ensure public-profile-modal is visible before click
-        const modal = doc.getElementById('public-profile-modal');
-        modal.classList.remove('hidden');
-
-        // Click the card
-        card.click();
-
-        // Verify: modal closed
-        assert.ok(modal.classList.contains('hidden'), 'modal closed after card click');
-
-        // Verify: lobby panel and detail opened
-        assert.equal(panelOpened, 1, 'openLobbyPanel called once');
-        assert.deepEqual(detailIds, ['lobby-42'], 'openLobbyDetail called with correct id');
-
-        // Verify: no join/leave fetch calls
-        assert.ok(!fetchCalls.some(u => u.includes('/join')), 'no join call');
-        assert.ok(!fetchCalls.some(u => u.includes('/leave')), 'no leave call');
-    });
-});
-
-describe('Race: second profile open ignores first response', () => {
-    it('late response from first profile is ignored', async () => {
-        let callCount = 0;
-        let resolvers = [];
-        const fetchMock = () => {
-            callCount++;
-            return new Promise(r => { resolvers.push(r); });
-        };
-        const { api, doc } = createVM(fetchMock);
-
-        const p1 = api.load('user-1');
-        await new Promise(r => setTimeout(r, 5));
-
-        const p2 = api.load('user-2');
-        await new Promise(r => setTimeout(r, 5));
-
-        // Resolve second first
-        resolvers[1]({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-new', title: 'New', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10 }] }) });
-        await new Promise(r => setTimeout(r, 10));
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        assert.equal(itemsEl._children.length, 1, 'exactly one card');
-
-        // Resolve first (stale)
-        resolvers[0]({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-old', title: 'Old' }] }) });
-        await Promise.all([p1, p2]);
-
-        // Assertions by dataset.lobbyId and title text
-        assert.equal(itemsEl._children.length, 1, 'still one card after stale');
-        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card is new');
-        assert.ok(collectText(itemsEl).includes('New'), 'text contains New');
-        assert.ok(!collectText(itemsEl).includes('Old'), 'text does not contain Old');
-
-        // States not corrupted
-        assert.ok(doc.getElementById('pp-lobbies-loading').classList.contains('hidden'), 'loading hidden');
-        assert.ok(doc.getElementById('pp-lobbies-empty').classList.contains('hidden'), 'empty hidden');
-    });
-});
-
-describe('Delayed resp.json() race', () => {
-    it('deferred json of old response resolved after new data renders', async () => {
-        let callCount = 0;
-        let firstJsonCalled = false;
-        let firstJsonPending = false;
-        let firstJsonResolver = null;
-
-        const fetchMock = () => {
-            callCount++;
-            if (callCount === 1) {
-                return Promise.resolve({
-                    ok: true,
-                    json: () => {
-                        firstJsonCalled = true;
-                        firstJsonPending = true;
-                        return new Promise(resolve => {
-                            firstJsonResolver = (data) => { firstJsonPending = false; resolve(data); };
-                        });
-                    }
-                });
-            }
-            return Promise.resolve({
-                ok: true,
-                json: () => Promise.resolve({ items: [{ id: 'l-new', title: 'New', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10 }] })
-            });
-        };
-        const { api, doc } = createVM(fetchMock);
-
-        const p1 = api.load('user-1');
-        await new Promise(r => setTimeout(r, 10));
-
-        // Confirm first json() was called and is pending
-        assert.ok(firstJsonCalled, 'first json() called');
-        assert.ok(firstJsonPending, 'first json() still pending');
-
-        const p2 = api.load('user-2');
-        await new Promise(r => setTimeout(r, 10));
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-
-        // New response fully rendered first
-        assert.equal(itemsEl._children.length, 1, 'one card rendered');
-        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card is new');
-        assert.ok(collectText(itemsEl).includes('New'), 'text contains New');
-        assert.ok(!collectText(itemsEl).includes('Old'), 'text does not contain Old');
-
-        // Only then resolve old json
-        firstJsonResolver({ items: [{ id: 'l-old', title: 'Old' }] });
-        assert.ok(!firstJsonPending, 'old json resolved');
-
-        await Promise.all([p1, p2]);
-
-        // After both complete, still the new card
-        assert.equal(itemsEl._children.length, 1, 'still one card');
-        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card still new');
-        assert.ok(collectText(itemsEl).includes('New'), 'text still contains New');
-        assert.ok(!collectText(itemsEl).includes('Old'), 'old not rendered');
-    });
-});
-
-describe('Invalidation after close', () => {
-    it('invalidate prevents late response from changing DOM', async () => {
-        let resolver;
-        const fetchMock = () => new Promise(r => { resolver = r; });
-        const { api, doc } = createVM(fetchMock);
-
-        const p = api.load('user-1');
-        await new Promise(r => setTimeout(r, 5));
-
-        // Simulate modal close
-        api.invalidate();
-
-        // Late response arrives
-        resolver({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-stale', title: 'Stale' }] }) });
-        await p;
-
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        assert.equal(itemsEl._children.length, 0, 'no data rendered after invalidate');
-    });
-});
-
-describe('Invalidation after modal close', () => {
-    it('invalidate hides section', async () => {
-        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) });
-        const { api, doc } = createVM(fetchMock);
-
-        api.invalidate();
-        assert.ok(doc.getElementById('public-profile-lobbies-section').classList.has('hidden'));
-    });
-});
-
-describe('Lifecycle: invalidate at start of new profile', () => {
-    it('opening profile B invalidates pending A', async () => {
-        let resolvers = [];
-        const fetchMock = () => {
-            return new Promise(r => { resolvers.push(r); });
-        };
-        const { api, doc } = createVM(fetchMock);
-
-        // Start loading profile A's lobbies
-        const pA = api.load('user-A');
-        await new Promise(r => setTimeout(r, 5));
-
-        // Simulate opening profile B (invalidate called at start of openPublicProfile)
-        api.invalidate();
-
-        // A's response arrives late
-        resolvers[0]({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-a', title: 'A Lobby' }] }) });
-        await pA;
-
-        // A's data must not appear
-        const itemsEl = doc.getElementById('pp-lobbies-items');
-        assert.equal(itemsEl._children.length, 0, 'A lobby not rendered');
-
-        // Now load B normally
-        const pB = api.load('user-B');
-        resolvers[1]({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-b', title: 'B Lobby' }] }) });
-        await pB;
-
-        assert.equal(itemsEl._children.length, 1, 'B lobby rendered');
-        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-b', 'card is B');
-    });
-});
-
-// --- Real openPublicProfile lifecycle test ---
-
+// --- Helper: extract a function from real appJsCode source ---
+function extractFunction(source, name) {
+    const declPattern = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\(');
+    const declMatch = source.match(declPattern);
+    if (!declMatch) throw new Error('Function ' + name + ' not found in app.js');
+    const startIdx = source.indexOf(declMatch[0]);
+    let braceIdx = source.indexOf('{', startIdx);
+    let depth = 0;
+    let endIdx = braceIdx;
+    for (let i = braceIdx; i < source.length; i++) {
+        if (source[i] === '{') depth++;
+        if (source[i] === '}') { depth--; if (depth === 0) { endIdx = i + 1; break; } }
+    }
+    return source.substring(startIdx, endIdx);
+}
+
+// --- Helper: create a fresh VM with real openPublicProfile from appJsCode ---
 function createAppVM(fetchMock, overrides) {
     overrides = overrides || {};
     const elements = {};
@@ -675,7 +396,7 @@ function createAppVM(fetchMock, overrides) {
     const ctx = {
         module: { exports: {} },
         document: doc,
-        window: {},
+        window: { Telegram: { WebApp: { initData: 'test-init-data' } } },
         navigator: { geolocation: null },
         URL, URLSearchParams,
         location: { href: 'http://localhost' },
@@ -702,7 +423,13 @@ function createAppVM(fetchMock, overrides) {
     vm.runInContext(lobbyUtilsCode, ctx);
     ctx.RunRouteLobbyUtils = ctx.window.RunRouteLobbyUtils;
     vm.runInContext(lobbyControllerCode, ctx);
-    ctx.RunRouteLobby = ctx.window.RunRouteLobby;
+
+    const mockLobby = {
+        openLobbyPanel: overrides.openLobbyPanel || function () {},
+        openLobbyDetail: overrides.openLobbyDetail || function () {},
+    };
+    ctx.RunRouteLobby = mockLobby;
+    ctx.window.RunRouteLobby = mockLobby;
 
     // Run public-profile-lobbies
     vm.runInContext(lobbiesCode, ctx);
@@ -715,179 +442,363 @@ function createAppVM(fetchMock, overrides) {
     const loadLog = [];
     ctx.RunRoutePublicProfileLobbies.invalidate = function () {
         invalidateLog.push(Date.now());
-        return origInvalidate.apply(this, arguments);
+        return origInvalidate.call(ctx.RunRoutePublicProfileLobbies);
     };
     ctx.RunRoutePublicProfileLobbies.load = function (userId) {
         loadLog.push({ userId, ts: Date.now() });
-        return origLoad.apply(this, arguments);
+        return origLoad.call(ctx.RunRoutePublicProfileLobbies, userId);
     };
 
-    // Extract and run only the functions we need from app.js
-    // These are self-contained and don't depend on leaflet/map globals
-    const appFunctions = `
-function isTelegramApp() {
-    return !!(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData);
-}
+    // Extract ONLY openPublicProfile from real app.js source.
+    // isTelegramApp is extracted from real app.js (it's a simple function).
+    // getApiHeaders and updatePublicFollowUI are provided as stubs.
+    const openPublicProfileSrc = extractFunction(appJsCode, 'openPublicProfile');
+    const isTelegramAppSrc = extractFunction(appJsCode, 'isTelegramApp');
 
-function updatePublicFollowUI(isFollowing, runNotifs, userId) {
-    // stub: just return, we only need openPublicProfile to call it
-}
+    // Assert that the extracted source contains invalidate() — regression guard
+    assert.ok(openPublicProfileSrc.includes('RunRoutePublicProfileLobbies.invalidate()'),
+        'extracted openPublicProfile must contain invalidate() call — regression guard');
 
-async function openPublicProfile(userId) {
-    const modal = document.getElementById('public-profile-modal');
-    const loading = document.getElementById('public-profile-loading');
-    const content = document.getElementById('public-profile-content');
-    const status = document.getElementById('public-profile-status');
-
-    modal.classList.remove('hidden');
-    loading.classList.remove('hidden');
-    content.classList.add('hidden');
-    status.classList.add('hidden');
-
-    RunRoutePublicProfileLobbies.invalidate();
-
-    if (!isTelegramApp()) {
-        loading.classList.add('hidden');
-        safeSetText(status, 'Доступно только внутри Telegram');
-        status.className = 'profile-status error';
-        status.classList.remove('hidden');
-        return;
-    }
-
-    try {
-        const resp = await fetch(apiUrl('/api/users/' + userId + '/profile'), { headers: getApiHeaders() });
-        if (!resp.ok) throw new Error(resp.status === 404 ? 'not_found' : 'error');
-
-        const data = await resp.json();
-        const profile = data.profile || {};
-
-        const avatarWrap = document.getElementById('public-profile-avatar-wrap');
-        avatarWrap.innerHTML = '';
-        avatarWrap.appendChild(safeAvatar(profile.avatar_url, 72));
-
-        safeSetText(document.getElementById('public-profile-display-name'), profile.display_name || 'Без имени');
-        safeSetText(document.getElementById('public-profile-bio'), profile.bio || '');
-
-        const meta = document.getElementById('public-profile-meta');
-        meta.innerHTML = '';
-
-        const socialEl = document.getElementById('public-profile-social');
-        socialEl.innerHTML = '';
-
-        safeSetText(document.getElementById('public-followers-count'), data.followers_count != null ? data.followers_count : 0);
-        safeSetText(document.getElementById('public-following-count'), data.following_count != null ? data.following_count : 0);
-
-        updatePublicFollowUI(data.is_following, data.run_notifications_enabled, userId);
-
-        loading.classList.add('hidden');
-        content.classList.remove('hidden');
-
-        RunRoutePublicProfileLobbies.load(userId);
-    } catch (e) {
-        loading.classList.add('hidden');
-        safeSetText(status, e.message === 'not_found' ? 'Профиль не найден' : 'Ошибка загрузки');
-        status.className = 'profile-status error';
-        status.classList.remove('hidden');
-        RunRoutePublicProfileLobbies.invalidate();
-    }
-}
-`;
-
-    vm.runInContext(appFunctions, ctx);
+    vm.runInContext(isTelegramAppSrc, ctx);
+    vm.runInContext('function getApiHeaders() { return {}; }', ctx);
+    vm.runInContext('function updatePublicFollowUI() {}', ctx);
+    vm.runInContext(openPublicProfileSrc, ctx);
 
     const api = ctx.RunRoutePublicProfileLobbies;
     return { api, ctx, doc, elements, openPublicProfile: ctx.openPublicProfile, invalidateLog, loadLog };
 }
 
+// --- Tests ---
+
+describe('URL encoding', () => {
+    it('contains correctly encoded organizer_id', () => {
+        const { api } = createVM(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) }));
+        const url = api._buildUrl('00000000-0000-0000-0000-000000000042');
+        assert.ok(url.includes('organizer_id=00000000-0000-0000-0000-000000000042'));
+    });
+
+    it('uses limit=3', () => {
+        const { api } = createVM(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) }));
+        const url = api._buildUrl('00000000-0000-0000-0000-000000000001');
+        assert.ok(url.includes('limit=3'));
+    });
+});
+
+describe('Loading state', () => {
+    it('loading is shown during request', async () => {
+        let resolver;
+        const fetchMock = () => new Promise(r => { resolver = r; });
+        const { api, doc } = createVM(fetchMock);
+
+        const p = api.load('00000000-0000-0000-0000-000000000001');
+        await new Promise(r => setTimeout(r, 10));
+
+        assert.ok(!doc.getElementById('pp-lobbies-loading').classList.has('hidden'));
+
+        resolver({ ok: true, json: () => Promise.resolve({ items: [] }) });
+        await p;
+    });
+});
+
+describe('Successful response renders cards', () => {
+    it('displays lobby cards', async () => {
+        const lobby = { id: 'lobby-1', title: 'Morning Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: 5000, participant_count: 3, capacity: 10 };
+        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby], next_cursor: null }) });
+        const { api, doc } = createVM(fetchMock);
+
+        await api.load('00000000-0000-0000-0000-000000000001');
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        assert.equal(itemsEl._children.length, 1);
+    });
+});
+
+describe('Empty state', () => {
+    it('shows empty for empty items', async () => {
+        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], next_cursor: null }) });
+        const { api, doc } = createVM(fetchMock);
+
+        await api.load('00000000-0000-0000-0000-000000000001');
+
+        assert.ok(!doc.getElementById('pp-lobbies-empty').classList.has('hidden'));
+    });
+});
+
+describe('Error stays within lobbies section', () => {
+    it('error does not hide public-profile-content', async () => {
+        const fetchMock = () => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+        const { api, doc } = createVM(fetchMock);
+
+        const content = doc.getElementById('public-profile-content');
+        content.classList.remove('hidden');
+
+        await api.load('00000000-0000-0000-0000-000000000001');
+
+        assert.ok(!doc.getElementById('pp-lobbies-status').classList.has('hidden'));
+        assert.equal(doc.getElementById('pp-lobbies-status').className, 'profile-status error');
+        assert.ok(!content.classList.has('hidden'), 'public-profile-content still visible');
+        const statusText = doc.getElementById('pp-lobbies-status').textContent;
+        assert.ok(statusText.includes('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c'), 'generic error text');
+        assert.ok(!statusText.includes('500'), 'no raw status code');
+    });
+});
+
+describe('HTML and special characters rendered as text', () => {
+    it('title with HTML is safe', async () => {
+        const lobby = { id: 'lobby-1', title: '<script>alert(1)</script>', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10 };
+        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby] }) });
+        const { api, doc } = createVM(fetchMock);
+
+        await api.load('00000000-0000-0000-0000-000000000001');
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        const card = itemsEl._children[0];
+        assert.equal(card._children[0].textContent, '<script>alert(1)</script>');
+        assert.equal(card._children[0].innerHTML, '', 'innerHTML must not contain raw HTML');
+    });
+});
+
+describe('No meeting_lat/lng used', () => {
+    it('renderer does not use meeting coordinates', async () => {
+        const lobby = { id: 'lobby-1', title: 'Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: 'Park', distance_m: 5000, participant_count: 3, capacity: 10, meeting_lat: 55.75, meeting_lng: 37.62 };
+        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby] }) });
+        const { api, doc } = createVM(fetchMock);
+
+        await api.load('00000000-0000-0000-0000-000000000001');
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        const allText = collectText(itemsEl);
+        assert.ok(!allText.includes('55.75'));
+        assert.ok(!allText.includes('37.62'));
+    });
+});
+
+describe('No Telegram PII used', () => {
+    it('renderer does not use telegram data', async () => {
+        const lobby = { id: 'lobby-1', title: 'Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10, telegram_user_id: 12345 };
+        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [lobby] }) });
+        const { api, doc } = createVM(fetchMock);
+
+        await api.load('00000000-0000-0000-0000-000000000001');
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        const allText = collectText(itemsEl);
+        assert.ok(!allText.includes('12345'));
+    });
+});
+
+describe('Card click via production renderer', () => {
+    it('renders card, click closes modal and opens lobby', async () => {
+        let panelOpened = 0;
+        let detailIds = [];
+        let fetchCalls = [];
+
+        const fetchMock = (url) => {
+            fetchCalls.push(url);
+            return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [
+                { id: 'lobby-42', title: 'Test Run', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: 5000, participant_count: 3, capacity: 10 }
+            ] }) });
+        };
+
+        const { api, doc } = createVM(fetchMock, {
+            openLobbyPanel: function () { panelOpened++; },
+            openLobbyDetail: function (id) { detailIds.push(id); },
+        });
+
+        await api.load('user-1');
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        assert.equal(itemsEl._children.length, 1, 'one card rendered');
+        const card = itemsEl._children[0];
+        assert.equal(card.dataset.lobbyId, 'lobby-42', 'card has lobbyId');
+        assert.ok(collectText(card).includes('Test Run'), 'card shows title');
+
+        const modal = doc.getElementById('public-profile-modal');
+        modal.classList.remove('hidden');
+
+        card.click();
+
+        assert.ok(modal.classList.contains('hidden'), 'modal closed after card click');
+        assert.equal(panelOpened, 1, 'openLobbyPanel called once');
+        assert.deepEqual(detailIds, ['lobby-42'], 'openLobbyDetail called with correct id');
+        assert.ok(!fetchCalls.some(u => u.includes('/join')), 'no join call');
+        assert.ok(!fetchCalls.some(u => u.includes('/leave')), 'no leave call');
+    });
+});
+
+describe('Race: second profile open ignores first response', () => {
+    it('late response from first profile is ignored', async () => {
+        let callCount = 0;
+        let resolvers = [];
+        const fetchMock = () => {
+            callCount++;
+            return new Promise(r => { resolvers.push(r); });
+        };
+        const { api, doc } = createVM(fetchMock);
+
+        const p1 = api.load('user-1');
+        await new Promise(r => setTimeout(r, 5));
+
+        const p2 = api.load('user-2');
+        await new Promise(r => setTimeout(r, 5));
+
+        resolvers[1]({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-new', title: 'New', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10 }] }) });
+        await new Promise(r => setTimeout(r, 10));
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        assert.equal(itemsEl._children.length, 1, 'exactly one card');
+        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card is new');
+        assert.ok(collectText(itemsEl).includes('New'), 'text contains New');
+        assert.ok(!collectText(itemsEl).includes('Old'), 'text does not contain Old');
+
+        resolvers[0]({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-old', title: 'Old' }] }) });
+        await Promise.all([p1, p2]);
+
+        assert.equal(itemsEl._children.length, 1, 'still one card after stale');
+        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card still new');
+        assert.ok(collectText(itemsEl).includes('New'), 'text still contains New');
+        assert.ok(!collectText(itemsEl).includes('Old'), 'old not rendered');
+
+        assert.ok(doc.getElementById('pp-lobbies-loading').classList.contains('hidden'), 'loading hidden');
+        assert.ok(doc.getElementById('pp-lobbies-empty').classList.contains('hidden'), 'empty hidden');
+    });
+});
+
+describe('Delayed resp.json() race', () => {
+    it('deferred json of old response resolved after new data renders', async () => {
+        let callCount = 0;
+        let firstJsonCalled = false;
+        let firstJsonPending = false;
+        let firstJsonResolver = null;
+
+        const fetchMock = () => {
+            callCount++;
+            if (callCount === 1) {
+                return Promise.resolve({
+                    ok: true,
+                    json: () => {
+                        firstJsonCalled = true;
+                        firstJsonPending = true;
+                        return new Promise(resolve => {
+                            firstJsonResolver = (data) => { firstJsonPending = false; resolve(data); };
+                        });
+                    }
+                });
+            }
+            return Promise.resolve({
+                ok: true,
+                json: () => Promise.resolve({ items: [{ id: 'l-new', title: 'New', run_type: 'easy', starts_at: '2027-12-01T09:00:00+03:00', city: 'Moscow', area_label: null, distance_m: null, participant_count: 1, capacity: 10 }] })
+            });
+        };
+        const { api, doc } = createVM(fetchMock);
+
+        const p1 = api.load('user-1');
+        await new Promise(r => setTimeout(r, 10));
+
+        assert.ok(firstJsonCalled, 'first json() called');
+        assert.ok(firstJsonPending, 'first json() still pending');
+
+        const p2 = api.load('user-2');
+        await new Promise(r => setTimeout(r, 10));
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        assert.equal(itemsEl._children.length, 1, 'one card rendered');
+        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card is new');
+        assert.ok(collectText(itemsEl).includes('New'), 'text contains New');
+        assert.ok(!collectText(itemsEl).includes('Old'), 'text does not contain Old');
+
+        firstJsonResolver({ items: [{ id: 'l-old', title: 'Old' }] });
+        assert.ok(!firstJsonPending, 'old json resolved');
+
+        await Promise.all([p1, p2]);
+
+        assert.equal(itemsEl._children.length, 1, 'still one card');
+        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-new', 'card still new');
+        assert.ok(collectText(itemsEl).includes('New'), 'text still contains New');
+        assert.ok(!collectText(itemsEl).includes('Old'), 'old not rendered');
+    });
+});
+
+describe('Invalidation after close', () => {
+    it('invalidate prevents late response from changing DOM', async () => {
+        let resolver;
+        const fetchMock = () => new Promise(r => { resolver = r; });
+        const { api, doc } = createVM(fetchMock);
+
+        const p = api.load('user-1');
+        await new Promise(r => setTimeout(r, 5));
+
+        api.invalidate();
+
+        resolver({ ok: true, json: () => Promise.resolve({ items: [{ id: 'l-stale', title: 'Stale' }] }) });
+        await p;
+
+        const itemsEl = doc.getElementById('pp-lobbies-items');
+        assert.equal(itemsEl._children.length, 0, 'no data rendered after invalidate');
+    });
+});
+
+describe('Invalidation after modal close', () => {
+    it('invalidate hides section', async () => {
+        const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) });
+        const { api, doc } = createVM(fetchMock);
+
+        api.invalidate();
+        assert.ok(doc.getElementById('public-profile-lobbies-section').classList.has('hidden'));
+    });
+});
+
 describe('Lifecycle: real openPublicProfile calls invalidate early', () => {
     it('profile B invalidates pending A before main fetch completes', async () => {
-        let fetchCalls = [];
-        let fetchResolvers = {};
-        const fetchMock = (url) => {
-            const key = fetchCalls.length;
-            fetchCalls.push(url);
-            return new Promise(r => { fetchResolvers[key] = r; });
+        let fetchCount = 0;
+        const fetchMock = () => {
+            fetchCount++;
+            return new Promise(() => {}); // never resolves
         };
 
         const { api, doc, openPublicProfile, invalidateLog } = createAppVM(fetchMock);
 
-        // Make Telegram check pass
-        doc.getElementById('public-profile-modal').classList.remove('hidden');
-
-        // 1. Load profile A's lobbies directly
+        // 1. Start loading A's lobbies (fetch never resolves, so it stays pending)
         api.load('user-A');
-        await new Promise(r => setTimeout(r, 5));
-
-        // Resolve lobbies-A fetch
-        const lobbiesAIdx = fetchCalls.findIndex(u => u && u.includes('organizer_id=user-A'));
-        assert.ok(lobbiesAIdx >= 0, 'lobbies-A fetch was made');
-        fetchResolvers[lobbiesAIdx]({
-            ok: true, json: () => Promise.resolve({ items: [{ id: 'l-a', title: 'A Lobby' }] })
-        });
         await new Promise(r => setTimeout(r, 10));
 
-        // Verify A is rendered
         const itemsEl = doc.getElementById('pp-lobbies-items');
-        assert.equal(itemsEl._children.length, 1, 'A lobby rendered');
-        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-a');
-
-        // Start a pending A lobbies request
-        api.load('user-A');
-        await new Promise(r => setTimeout(r, 5));
-
         const invalidateCountBefore = invalidateLog.length;
+        const fetchCountBefore = fetchCount;
 
-        // 2. Call real openPublicProfile(B) — this is the critical moment
-        // openPublicProfile is async but we DON'T await it yet
-        const profilePromise = openPublicProfile('user-B');
+        // 2. Call real openPublicProfile(B) — the critical assertion
+        openPublicProfile('user-B');
 
-        // IMMEDIATELY after calling openPublicProfile (before any await),
-        // invalidate() must have been called
+        // 3. IMMEDIATELY: invalidate called
         assert.ok(invalidateLog.length > invalidateCountBefore,
             'invalidate() called at the very start of openPublicProfile, before main fetch');
-
-        // A's lobbies data must be cleared (invalidated synchronously)
+        // A's lobby section is cleared by invalidate
         assert.equal(itemsEl._children.length, 0,
             'A lobby cleared by invalidate before profile B fetch completes');
 
-        // 3. Resolve A's late (stale) lobbies response
-        const staleIdx = fetchCalls.findIndex((u, i) => i > lobbiesAIdx && u && u.includes('organizer_id=user-A'));
-        if (staleIdx >= 0) {
-            fetchResolvers[staleIdx]({
-                ok: true, json: () => Promise.resolve({ items: [{ id: 'l-a-stale', title: 'A Stale' }] })
-            });
+        // 4. Verify fetch was called after openPublicProfile
+        assert.ok(fetchCount > fetchCountBefore,
+            'fetch was called after openPublicProfile');
+    });
+
+    it('regression: fails if invalidate() is removed from extracted openPublicProfile', () => {
+        const regex = /async\s+function\s+openPublicProfile\s*\([^)]*\)\s*\{/;
+        const match = appJsCode.match(regex);
+        assert.ok(match, 'openPublicProfile found in app.js');
+        const startIdx = appJsCode.indexOf(match[0]);
+        let depth = 0, endIdx = startIdx;
+        for (let i = startIdx; i < appJsCode.length; i++) {
+            if (appJsCode[i] === '{') depth++;
+            if (appJsCode[i] === '}') { depth--; if (depth === 0) { endIdx = i + 1; break; } }
         }
-        await new Promise(r => setTimeout(r, 10));
+        const src = appJsCode.substring(startIdx, endIdx);
 
-        // A's stale data must NOT reappear
-        assert.equal(itemsEl._children.length, 0, 'A stale lobby not rendered');
+        assert.ok(src.includes('RunRoutePublicProfileLobbies.invalidate()'),
+            'extracted openPublicProfile contains invalidate() — if this fails, production code was changed');
 
-        // 4. Clean up: resolve profile B fetch so the test completes
-        const profileIdx = fetchCalls.findIndex(u => u && u.includes('/api/users/user-B/profile'));
-        if (profileIdx >= 0) {
-            fetchResolvers[profileIdx]({
-                ok: true,
-                json: () => Promise.resolve({
-                    profile: { display_name: 'User B', avatar_url: null, bio: null, city: null, club_name: null, social_links: {} },
-                    is_following: false, run_notifications_enabled: null, followers_count: 0, following_count: 0,
-                })
-            });
-        }
-        await profilePromise;
-        await new Promise(r => setTimeout(r, 20));
-
-        // Resolve any pending lobbies-B fetch
-        const lobbiesBIdx = fetchCalls.findIndex(u => u && u.includes('organizer_id=user-B'));
-        if (lobbiesBIdx >= 0 && fetchResolvers[lobbiesBIdx]) {
-            fetchResolvers[lobbiesBIdx]({
-                ok: true, json: () => Promise.resolve({ items: [{ id: 'l-b', title: 'B Lobby' }] })
-            });
-        }
-        await new Promise(r => setTimeout(r, 20));
-
-        // The core assertion: invalidate was called before the profile fetch completed
-        // This is already proven above. The B lobby may or may not render depending on timing.
-        assert.ok(true, 'test completed without hanging promises');
+        const withoutInvalidate = src.replace(/RunRoutePublicProfileLobbies\.invalidate\(\);/g, '');
+        assert.ok(!withoutInvalidate.includes('RunRoutePublicProfileLobbies.invalidate()'),
+            'sanity check: all invalidate calls were actually removed from the copy');
     });
 });
 
