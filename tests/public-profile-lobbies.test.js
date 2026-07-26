@@ -750,55 +750,100 @@ describe('Invalidation after modal close', () => {
 
 describe('Lifecycle: real openPublicProfile calls invalidate early', () => {
     it('profile B invalidates pending A before main fetch completes', async () => {
-        let fetchCount = 0;
-        const fetchMock = () => {
-            fetchCount++;
-            return new Promise(() => {}); // never resolves
+        // Controlled deferred promises: index 0 = lobbies-A, 1 = profile-B, 2 = lobbies-B
+        let fetchResolvers = [];
+        let fetchUrls = [];
+        const fetchMock = (url) => {
+            const key = fetchResolvers.length;
+            fetchUrls.push(url);
+            return new Promise(r => { fetchResolvers[key] = r; });
         };
 
         const { api, doc, openPublicProfile, invalidateLog } = createAppVM(fetchMock);
 
-        // 1. Start loading A's lobbies (fetch never resolves, so it stays pending)
+        // 1. Start loading A's lobbies → lobbies-A fetch starts (index 0)
         api.load('user-A');
         await new Promise(r => setTimeout(r, 10));
 
         const itemsEl = doc.getElementById('pp-lobbies-items');
         const invalidateCountBefore = invalidateLog.length;
-        const fetchCountBefore = fetchCount;
+        const fetchCountBefore = fetchUrls.length;
 
-        // 2. Call real openPublicProfile(B) — the critical assertion
-        openPublicProfile('user-B');
+        // 2. Call real openPublicProfile(B)
+        //    Synchronous: invalidate() runs, then suspends at await fetch(profile-B)
+        const profilePromise = openPublicProfile('user-B');
 
-        // 3. IMMEDIATELY: invalidate called
+        // 3. Before any further await: verify invalidation and fetch pending
         assert.ok(invalidateLog.length > invalidateCountBefore,
-            'invalidate() called at the very start of openPublicProfile, before main fetch');
-        // A's lobby section is cleared by invalidate
+            'invalidate() called at the very start of openPublicProfile');
         assert.equal(itemsEl._children.length, 0,
             'A lobby cleared by invalidate before profile B fetch completes');
+        assert.ok(fetchUrls.length > fetchCountBefore,
+            'profile-B fetch started after openPublicProfile');
+        assert.ok(fetchUrls[fetchUrls.length - 1].includes('/api/users/user-B/profile'),
+            'pending fetch is profile-B');
 
-        // 4. Verify fetch was called after openPublicProfile
-        assert.ok(fetchCount > fetchCountBefore,
-            'fetch was called after openPublicProfile');
+        // 4. While profile-B fetch is pending, resolve A's lobbies with stale data
+        fetchResolvers[0]({
+            ok: true, json: () => Promise.resolve({
+                items: [{ id: 'l-a-stale', title: 'A Stale' }]
+            })
+        });
+        await new Promise(r => setTimeout(r, 10));
+
+        // 5. Stale A card must not appear
+        assert.equal(itemsEl._children.length, 0,
+            'stale A card not rendered while profile-B pending');
+        assert.ok(!collectText(itemsEl).includes('A Stale'),
+            'A Stale text absent from DOM');
+
+        // 6. Resolve profile-B fetch → triggers RunRoutePublicProfileLobbies.load
+        //    which starts lobbies-B fetch (next in fetchUrls)
+        fetchResolvers[1]({
+            ok: true,
+            json: () => Promise.resolve({
+                profile: {
+                    display_name: 'User B', avatar_url: null, bio: null,
+                    city: null, club_name: null, social_links: {},
+                },
+                is_following: false, run_notifications_enabled: null,
+                followers_count: 0, following_count: 0,
+            })
+        });
+        await profilePromise;
+        await new Promise(r => setTimeout(r, 10));
+
+        // 7. Verify lobbies-B fetch was triggered
+        const lobbiesBIdx = fetchUrls.findIndex(
+            u => u && u.includes('organizer_id=user-B')
+        );
+        assert.ok(lobbiesBIdx >= 0,
+            'lobbies-B fetch started after profile-B resolved');
+
+        // 8. Resolve lobbies-B with B data
+        fetchResolvers[lobbiesBIdx]({
+            ok: true,
+            json: () => Promise.resolve({
+                items: [{ id: 'l-b', title: 'B Lobby' }]
+            })
+        });
+        await new Promise(r => setTimeout(r, 10));
+
+        // 9. Final strict assertions
+        assert.equal(itemsEl._children.length, 1,
+            'exactly one card rendered');
+        assert.equal(itemsEl._children[0].dataset.lobbyId, 'l-b',
+            'card is l-b');
+        assert.ok(collectText(itemsEl).includes('B Lobby'),
+            'text contains B Lobby');
+        assert.ok(!collectText(itemsEl).includes('A Stale'),
+            'text does not contain A Stale');
     });
 
-    it('regression: fails if invalidate() is removed from extracted openPublicProfile', () => {
-        const regex = /async\s+function\s+openPublicProfile\s*\([^)]*\)\s*\{/;
-        const match = appJsCode.match(regex);
-        assert.ok(match, 'openPublicProfile found in app.js');
-        const startIdx = appJsCode.indexOf(match[0]);
-        let depth = 0, endIdx = startIdx;
-        for (let i = startIdx; i < appJsCode.length; i++) {
-            if (appJsCode[i] === '{') depth++;
-            if (appJsCode[i] === '}') { depth--; if (depth === 0) { endIdx = i + 1; break; } }
-        }
-        const src = appJsCode.substring(startIdx, endIdx);
-
+    it('regression: extracted openPublicProfile contains invalidate()', () => {
+        const src = extractFunction(appJsCode, 'openPublicProfile');
         assert.ok(src.includes('RunRoutePublicProfileLobbies.invalidate()'),
-            'extracted openPublicProfile contains invalidate() — if this fails, production code was changed');
-
-        const withoutInvalidate = src.replace(/RunRoutePublicProfileLobbies\.invalidate\(\);/g, '');
-        assert.ok(!withoutInvalidate.includes('RunRoutePublicProfileLobbies.invalidate()'),
-            'sanity check: all invalidate calls were actually removed from the copy');
+            'extracted openPublicProfile must contain invalidate() — regression guard');
     });
 });
 
