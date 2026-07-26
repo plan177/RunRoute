@@ -235,13 +235,12 @@ async def process_due_lobby_notifications_once(bot) -> int:
     sent_count = 0
 
     for delivery in pending:
-        telegram_user_id = delivery["telegram_user_id"]
-
         valid = await verify_lobby_delivery_valid(delivery["id"])
         if valid is None:
             await mark_lobby_delivery_skipped(delivery["id"])
             continue
 
+        telegram_user_id = valid["telegram_user_id"]
         payload = delivery["payload"]
         if isinstance(payload, str):
             import json

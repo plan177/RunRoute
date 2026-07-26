@@ -59,8 +59,8 @@ async def create_deliveries_for_subscribers(
 ) -> int:
     """Create delivery rows for all eligible subscribers.
 
-    Eligible: users who follow the organizer, have run_notifications_enabled = true,
-    are active, have a public profile, and are NOT the organizer.
+    Eligible: active users who follow the organizer, have
+    run_notifications_enabled = true, and are NOT the organizer.
 
     Returns the number of deliveries created (0 if none).
     """
@@ -70,7 +70,6 @@ async def create_deliveries_for_subscribers(
         SELECT $1, f.follower_id
         FROM public.follows f
         JOIN public.users u ON u.id = f.follower_id AND u.is_active = true
-        JOIN public.profiles p ON p.user_id = f.follower_id AND p.is_public = true
         WHERE f.following_id = $2
           AND f.run_notifications_enabled = true
           AND f.follower_id <> $2
@@ -139,11 +138,9 @@ async def fetch_pending_lobby_deliveries(limit: int = BATCH_LIMIT) -> list[dict]
             rows = await conn.fetch(
                 """
                 SELECT d.id, d.event_id, d.recipient_user_id, d.attempts,
-                       e.lobby_id, e.payload,
-                       u.telegram_user_id
+                       e.lobby_id, e.payload
                 FROM public.lobby_notification_deliveries d
                 JOIN public.lobby_notification_events e ON e.id = d.event_id
-                JOIN public.users u ON u.id = d.recipient_user_id
                 WHERE d.status = 'pending'
                 ORDER BY d.created_at ASC
                 LIMIT $1
@@ -178,12 +175,22 @@ async def verify_lobby_delivery_valid(delivery_id: UUID) -> Optional[dict]:
         row = await conn.fetchrow(
             """
             SELECT d.id, d.event_id, d.recipient_user_id, d.status,
-                   e.lobby_id, e.payload
+                   e.lobby_id, e.payload, recipient.telegram_user_id
             FROM public.lobby_notification_deliveries d
             JOIN public.lobby_notification_events e ON e.id = d.event_id
             JOIN public.run_lobbies l ON l.id = e.lobby_id
+            JOIN public.users recipient
+              ON recipient.id = d.recipient_user_id
+             AND recipient.is_active = true
+             AND recipient.telegram_user_id IS NOT NULL
+            JOIN public.users organizer
+              ON organizer.id = l.organizer_id
+             AND organizer.is_active = true
+            JOIN public.profiles organizer_profile
+              ON organizer_profile.user_id = organizer.id
+             AND organizer_profile.is_public = true
             JOIN public.follows f ON f.follower_id = d.recipient_user_id
-                                    AND f.following_id = l.organizer_id
+                                 AND f.following_id = l.organizer_id
             WHERE d.id = $1
               AND d.status = 'processing'
               AND f.run_notifications_enabled = true

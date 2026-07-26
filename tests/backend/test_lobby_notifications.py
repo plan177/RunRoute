@@ -252,6 +252,24 @@ async def test_create_deliveries_for_subscribers_zero():
     assert count == 0
 
 
+@pytest.mark.asyncio
+async def test_create_deliveries_includes_private_active_subscriber():
+    from backend.lobby_notifications import create_deliveries_for_subscribers
+    from uuid import uuid4
+
+    conn = _FakeConn(execute_return="INSERT 0 1")
+    count = await create_deliveries_for_subscribers(
+        conn, event_id=uuid4(), organizer_id=uuid4(),
+    )
+
+    sql = conn._execute_calls[0][0].lower()
+    assert count == 1
+    assert "join public.profiles" not in sql
+    assert "u.is_active = true" in sql
+    assert "f.run_notifications_enabled = true" in sql
+    assert "f.follower_id <> $2" in sql
+
+
 # --- create_lobby integration with notifications ---
 
 
@@ -327,7 +345,6 @@ async def test_fetch_pending_lobby_deliveries_returns_list():
         "recipient_user_id": uuid4(), "attempts": 0,
         "lobby_id": uuid4(),
         "payload": json.dumps({"title": "Run"}),
-        "telegram_user_id": 999,
     }
     conn = _FakeConn(fetch_return=[delivery])
     pool = _FakePool(conn)
@@ -336,7 +353,7 @@ async def test_fetch_pending_lobby_deliveries_returns_list():
         result = await fetch_pending_lobby_deliveries(limit=5)
 
     assert len(result) == 1
-    assert result[0]["telegram_user_id"] == 999
+    assert "telegram_user_id" not in result[0]
 
 
 @pytest.mark.asyncio
@@ -515,6 +532,26 @@ async def test_process_lobby_notifications_sends_message():
 
 
 @pytest.mark.asyncio
+async def test_process_lobby_notifications_uses_fresh_verified_telegram_user_id():
+    bot_mod = _reload_bot()
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+    delivery = _make_lobby_delivery()
+    delivery["telegram_user_id"] = 111111
+    verified = {**delivery, "telegram_user_id": 222222}
+
+    with patch("backend.lobby_notifications.recover_stale_lobby_processing", new_callable=AsyncMock), \
+         patch("backend.lobby_notifications.fetch_pending_lobby_deliveries", new_callable=AsyncMock, return_value=[delivery]), \
+         patch("backend.lobby_notifications.verify_lobby_delivery_valid", new_callable=AsyncMock, return_value=verified), \
+         patch("backend.lobby_notifications.mark_lobby_delivery_sent", new_callable=AsyncMock), \
+         patch("backend.lobby_notifications.mark_lobby_delivery_skipped", new_callable=AsyncMock), \
+         patch("backend.lobby_notifications.mark_lobby_delivery_failed", new_callable=AsyncMock):
+        await bot_mod.process_due_lobby_notifications_once(mock_bot)
+
+    assert mock_bot.send_message.await_args.kwargs["chat_id"] == 222222
+
+
+@pytest.mark.asyncio
 async def test_process_lobby_notifications_skips_invalid():
     bot_mod = _reload_bot()
     mock_bot = MagicMock()
@@ -666,23 +703,21 @@ async def test_lobby_batch_failure_does_not_break_calendar_batch(caplog):
     mock_bot = MagicMock()
 
     with patch("backend.reminders.recover_stale_processing", new_callable=AsyncMock), \
-         patch("backend.reminders.fetch_due_reminders", new_callable=AsyncMock, return_value=[]), \
+         patch("backend.reminders.fetch_due_reminders", new_callable=AsyncMock, return_value=[]) as calendar_batch, \
          patch("backend.reminders.verify_reminder_still_valid", new_callable=AsyncMock), \
          patch("backend.reminders.mark_sent", new_callable=AsyncMock), \
          patch("backend.reminders.mark_failed", new_callable=AsyncMock), \
          patch("bot.process_due_lobby_notifications_once", new_callable=AsyncMock,
-               side_effect=RuntimeError("lobby DB crash")):
+               side_effect=RuntimeError("lobby DB crash")) as lobby_batch, \
+         patch("bot.asyncio.sleep", new_callable=AsyncMock,
+               side_effect=[None, asyncio.CancelledError]):
         with caplog.at_level(logging.ERROR, logger="bot"):
-            try:
-                await asyncio.wait_for(
-                    asyncio.ensure_future(bot_mod.reminder_worker(type("MockApp", (), {"bot": mock_bot})())),
-                    timeout=0.1,
-                )
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
+            await bot_mod.reminder_worker(type("MockApp", (), {"bot": mock_bot})())
 
     error_records = [r for r in caplog.records if "Lobby notification" in r.message]
-    assert len(error_records) >= 1
+    assert calendar_batch.await_count == 2
+    assert lobby_batch.await_count == 2
+    assert len(error_records) == 2
     assert "lobby_notification_tick" in error_records[0].message
 
 
@@ -750,67 +785,84 @@ async def test_lobby_notification_log_action_format(caplog):
 # --- Skip conditions ---
 
 
-@pytest.mark.asyncio
-async def test_skip_unsubscribed_user():
-    """User who unsubscribed should get skipped."""
+async def _capture_verify_sql():
     from backend.lobby_notifications import verify_lobby_delivery_valid
     from uuid import uuid4
 
-    conn = _FakeConn(fetchrow_return=None)  # verify returns None
-    pool = _FakePool(conn)
+    captured = []
 
+    class CapturingConn(_FakeConn):
+        async def fetchrow(self, sql, *args):
+            captured.append(sql)
+            return {
+                "id": uuid4(), "event_id": uuid4(),
+                "recipient_user_id": uuid4(), "status": "processing",
+                "lobby_id": uuid4(), "payload": "{}",
+                "telegram_user_id": 123456,
+            }
+
+    pool = _FakePool(CapturingConn())
     with patch("backend.lobby_notifications.get_db_pool", return_value=pool):
-        result = await verify_lobby_delivery_valid(uuid4())
+        await verify_lobby_delivery_valid(uuid4())
+    return " ".join(captured[0].lower().split())
 
-    assert result is None
+
+@pytest.mark.asyncio
+async def test_verify_requires_processing_delivery():
+    sql = await _capture_verify_sql()
+    assert "d.status = 'processing'" in sql
+
+
+@pytest.mark.asyncio
+async def test_verify_requires_active_recipient():
+    sql = await _capture_verify_sql()
+    assert "recipient.is_active = true" in sql
+
+
+@pytest.mark.asyncio
+async def test_verify_requires_recipient_telegram_user_id():
+    sql = await _capture_verify_sql()
+    assert "recipient.telegram_user_id is not null" in sql
+    assert "recipient.telegram_user_id" in sql.split("from", 1)[0]
+
+
+@pytest.mark.asyncio
+async def test_verify_requires_active_organizer():
+    sql = await _capture_verify_sql()
+    assert "organizer.is_active = true" in sql
+
+
+@pytest.mark.asyncio
+async def test_verify_requires_public_organizer():
+    sql = await _capture_verify_sql()
+    assert "organizer_profile.is_public = true" in sql
+
+
+@pytest.mark.asyncio
+async def test_skip_unsubscribed_user():
+    """User who unsubscribed should get skipped."""
+    sql = await _capture_verify_sql()
+    assert "join public.follows f" in sql
+    assert "f.follower_id = d.recipient_user_id" in sql
+    assert "f.following_id = l.organizer_id" in sql
 
 
 @pytest.mark.asyncio
 async def test_skip_notifications_disabled_user():
     """User who disabled run_notifications_enabled should get skipped."""
-    from backend.lobby_notifications import verify_lobby_delivery_valid
-    from uuid import uuid4
-
-    # verify_lobby_delivery_valid joins on follows WHERE run_notifications_enabled = true
-    # If disabled, the JOIN returns nothing → result is None
-    conn = _FakeConn(fetchrow_return=None)
-    pool = _FakePool(conn)
-
-    with patch("backend.lobby_notifications.get_db_pool", return_value=pool):
-        result = await verify_lobby_delivery_valid(uuid4())
-
-    assert result is None
+    sql = await _capture_verify_sql()
+    assert "f.run_notifications_enabled = true" in sql
 
 
 @pytest.mark.asyncio
 async def test_skip_cancelled_lobby():
     """Cancelled lobby should not be sent."""
-    from backend.lobby_notifications import verify_lobby_delivery_valid
-    from uuid import uuid4
-
-    # verify_lobby_delivery_valid checks l.status = 'open'
-    # If lobby is cancelled, the JOIN returns nothing
-    conn = _FakeConn(fetchrow_return=None)
-    pool = _FakePool(conn)
-
-    with patch("backend.lobby_notifications.get_db_pool", return_value=pool):
-        result = await verify_lobby_delivery_valid(uuid4())
-
-    assert result is None
+    sql = await _capture_verify_sql()
+    assert "l.status = 'open'" in sql
 
 
 @pytest.mark.asyncio
 async def test_skip_past_lobby():
     """Past lobby (starts_at <= now()) should not be sent."""
-    from backend.lobby_notifications import verify_lobby_delivery_valid
-    from uuid import uuid4
-
-    # verify_lobby_delivery_valid checks l.starts_at > now()
-    # If past, the JOIN returns nothing
-    conn = _FakeConn(fetchrow_return=None)
-    pool = _FakePool(conn)
-
-    with patch("backend.lobby_notifications.get_db_pool", return_value=pool):
-        result = await verify_lobby_delivery_valid(uuid4())
-
-    assert result is None
+    sql = await _capture_verify_sql()
+    assert "l.starts_at > now()" in sql
