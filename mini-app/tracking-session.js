@@ -1,11 +1,15 @@
 (function (root, factory) {
-    const api = factory();
+    const navigation = root && root.RunRouteNavigation ?
+        root.RunRouteNavigation :
+        (typeof module !== 'undefined' && module.exports ?
+            require('./navigation-session.js') : null);
+    const api = factory(navigation);
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     if (root) root.RunRouteTracking = api;
-})(typeof window !== 'undefined' ? window : globalThis, function () {
+})(typeof window !== 'undefined' ? window : globalThis, function (Navigation) {
     'use strict';
 
-    const SESSION_VERSION = 1;
+    const SESSION_VERSION = 2;
     const MAX_POINTS = 100000;
     const GAP_MS = 30000;
     const DEFAULT_FILTERS = Object.freeze({
@@ -31,6 +35,8 @@
     function createSession(options) {
         const opts = options || {};
         const now = finite(opts.now) ? opts.now : Date.now();
+        const navigation = Navigation && opts.navigation ?
+            Navigation.restoreNavigationState(opts.navigation) : null;
         return {
             version: SESSION_VERSION,
             id: opts.id || newId(),
@@ -44,7 +50,8 @@
             currentSegmentIndex: 0,
             lastValidPoint: null,
             updatedAt: now,
-            interruptionCount: 0
+            interruptionCount: 0,
+            navigation: navigation ? copy(navigation) : null
         };
     }
 
@@ -56,7 +63,7 @@
     }
 
     function validateSession(value) {
-        if (!value || value.version !== SESSION_VERSION ||
+        if (!value || ![1, SESSION_VERSION].includes(value.version) ||
             typeof value.id !== 'string' || !value.id ||
             !['active', 'paused', 'interrupted'].includes(value.status) ||
             !finite(value.startedAt) || !finite(value.totalPausedMs) ||
@@ -88,6 +95,8 @@
             !nullableTime(value.interruptedAt)) return null;
         const last = value.lastValidPoint === null ? null : value.lastValidPoint;
         if (last !== null && !validPoint(last)) return null;
+        const navigation = value.version === 1 || !Navigation ? null :
+            Navigation.restoreNavigationState(value.navigation);
         return {
             version: SESSION_VERSION,
             id: value.id,
@@ -102,7 +111,8 @@
             lastValidPoint: last ? copy(last) : null,
             updatedAt: value.updatedAt,
             interruptionCount: Number.isInteger(value.interruptionCount) &&
-                value.interruptionCount >= 0 ? value.interruptionCount : 0
+                value.interruptionCount >= 0 ? value.interruptionCount : 0,
+            navigation: navigation ? copy(navigation) : null
         };
     }
 
@@ -428,16 +438,22 @@
             return copy(this.session);
         }
 
-        async start(id) {
+        async start(options) {
             if (this.session) return copy(this.session);
             if (!this.geolocation || typeof this.geolocation.watchPosition !== 'function') {
                 this.onGpsError('unsupported');
                 return null;
             }
+            const opts = typeof options === 'string' ?
+                { id: options, navigation: null } : (options || {});
             this.persistenceEnabled = true;
             this.acceptingPoints = true;
             this.wakeGeneration += 1;
-            this.session = createSession({ now: this.now(), id });
+            this.session = createSession({
+                now: this.now(),
+                id: opts.id,
+                navigation: opts.navigation || null
+            });
             this.permissionDenied = false;
             this._notify();
             const persisted = this._persist();
@@ -455,6 +471,7 @@
                     if (!this.acceptingPoints || !this.session ||
                         this.session.status !== 'active') return;
                     const coords = position.coords || {};
+                    const previousAcceptedAt = this.session.lastAcceptedAt;
                     const result = acceptPoint(this.session, {
                         lat: coords.latitude !== undefined ? coords.latitude : coords.lat,
                         lng: coords.longitude !== undefined ? coords.longitude : coords.lng,
@@ -463,6 +480,14 @@
                     });
                     if (!result.accepted) return;
                     this.session = result.session;
+                    if (this.session.navigation && Navigation) {
+                        this.session.navigation = Navigation.updateNavigationState(
+                            this.session.navigation,
+                            this.session.lastValidPoint,
+                            this.session.lastAcceptedAt,
+                            { previousAcceptedAt }
+                        );
+                    }
                     this._notify();
                     this._persist();
                 },
