@@ -20,6 +20,80 @@
 - Build recorded distance and GPX only from GPS segments.
 - Preserve the untracked user file `docs/UI_SPEC.md`.
 
+## Fixed Navigation Rules
+
+Persist `navigation` with this exact public shape:
+
+```js
+{
+    route: {
+        source: 'auto' | 'manual' | 'saved',
+        savedRouteId: string | null,
+        name: string,
+        points: [{ lat: number, lng: number }],
+        distanceKm: number
+    },
+    progressM: number,
+    remainingM: number,
+    matchedSegmentIndex: number,
+    distanceFromRouteM: number,
+    status: 'approaching_start' | 'on_route' | 'off_route' | 'completed',
+    offRouteSamples: number,
+    onRouteSamples: number,
+    completedAt: number | null
+}
+```
+
+`buildCumulativeDistances(route.points).totalM` is the canonical planned
+distance for progress, remaining distance, completion percentage, and search
+limits. `route.distanceKm` remains immutable declared metadata for display and
+saved-route compatibility. Validation requires a finite positive
+`distanceKm`, but does not rescale geometry when the values differ. Restoration
+recomputes cumulative geometry and clamps progress and remaining distance to
+the geometry total.
+
+Use these exact calculations and thresholds:
+
+```text
+effectiveDeviationM = max(0, distanceFromRouteM - max(0, accuracyM))
+effectiveStartDistanceM = max(0, distanceToFirstPointM - max(0, accuracyM))
+effectiveFinishDistanceM = max(0, distanceToLastPointM - max(0, accuracyM))
+start corridor: effectiveStartDistanceM <= 50
+finish corridor: effectiveFinishDistanceM <= 50
+off-route candidate: effectiveDeviationM > 60
+return candidate: effectiveDeviationM < 35
+off-route transition: 3 consecutive off-route candidates
+on-route return: 2 consecutive return candidates
+completion progress: progressM / geometryTotalM >= 0.98
+```
+
+Before activation, search segment `0` onward while the segment's starting
+cumulative distance is at most 250 metres, capped at the first 50 segments.
+Start activation uses distance to the first route point, not nearest-segment
+distance.
+
+After activation, search from three segment indices behind
+`matchedSegmentIndex` through at most 200 segment indices ahead. Reject a
+candidate whose along-route distance exceeds:
+
+```text
+previousProgressM + max(200, min(1000, elapsedSeconds * 12 + accuracyM))
+```
+
+Use zero elapsed seconds when accepted timestamps do not increase. Projection
+may inspect three prior segments, but persisted progress never decreases. When
+no candidate meets the index and jump limits, retain the previous match,
+progress, remaining distance, and distance from route.
+
+A sample with `effectiveDeviationM > 60` never advances progress, including
+the first two samples before transition to `off_route`. Progress stays frozen
+while status is `off_route`. The qualifying second return sample changes
+status to `on_route` and may advance progress.
+
+Show deviation when status is `off_route` or `effectiveDeviationM >= 35`.
+Display system gaps from `session.interruptionCount`; pause/resume segment
+boundaries do not increment that count.
+
 ## File Structure
 
 - Create `mini-app/navigation-session.js`: pure planned-route validation, geometry, progress state machine, and safe restoration.
@@ -29,7 +103,9 @@
 - Modify `mini-app/style.css`: distinguish planned and recorded state and style navigation statistics.
 - Create `tests/navigation-session.test.js`: direct tests of the production pure module.
 - Modify `tests/tracking-session.test.js`: controller persistence, migration, pause/resume, interruption, finish, and lifecycle coverage.
-- Modify relevant production regression tests under `tests/*.test.js`: browser integration assertions for auto/manual/saved starts and safe DOM rendering.
+- Create `tests/navigation-integration.test.js`: execute production `app.js`
+  handlers in a Node VM with controlled DOM, Leaflet, geolocation, Telegram,
+  fetch, and IndexedDB adapters.
 
 ---
 
@@ -199,8 +275,9 @@ Expected: FAIL on monotonic or forward-jump assertions.
 
 - [ ] **Step 7: Implement monotonic progress constraints**
 
-Allow a small segment-index rollback for matching noise, cap plausible forward
-movement using the prior match and point timing, retain the previous
+Allow exactly three segment indices of rollback for matching noise, apply the
+fixed 200-index and distance-based forward limits from Fixed Navigation Rules,
+retain the previous
 `progressM` for rejected candidates, and calculate
 `remainingM = max(0, routeDistanceM - progressM)`.
 
@@ -391,6 +468,7 @@ git commit -m "feat: integrate navigation tracking lifecycle"
 - Modify: `mini-app/app.js`
 - Modify: `tests/calendar-utils.test.js`
 - Modify: `tests/mode-utils.test.js` if the explicit navigation transition needs a pure transition flag
+- Create: `tests/navigation-integration.test.js`
 
 **Interfaces:**
 - Produces: `startNavigationSession(route, metadata)`
@@ -400,7 +478,8 @@ git commit -m "feat: integrate navigation tracking lifecycle"
 - [ ] **Step 1: Write failing production integration tests**
 
 Assert the HTML loads `navigation-session.js` before `tracking-session.js` and
-`app.js`. Inspect or execute production handlers to verify:
+`app.js`. Execute `app.js` in the Node VM harness and invoke its real
+production handlers to verify:
 
 - auto and manual completion reveal `Начать пробежку`;
 - opened saved routes retain the same action;
@@ -409,6 +488,8 @@ Assert the HTML loads `navigation-session.js` before `tracking-session.js` and
 - two clicks share one in-flight start;
 - an unfinished session opens recovery and prevents a new start;
 - free `Старт` passes `navigation: null`.
+
+Do not use regex or source-text matching as proof of runtime integration.
 
 - [ ] **Step 2: Run integration tests and verify RED**
 
@@ -431,6 +512,9 @@ Close the calendar after successful validation, display the route, and call
 the shared start. Restore prior UI state on load failure without logging the
 exception.
 
+Persist and reload the saved-route snapshot. Assert `source === 'saved'`, the
+exact `savedRouteId`, name, declared distance, and copied original geometry.
+
 - [ ] **Step 5: Run integration tests and verify GREEN**
 
 Run: `node --test tests/calendar-utils.test.js tests/mode-utils.test.js`
@@ -443,7 +527,7 @@ pass.
 Run:
 
 ```text
-git add -- mini-app/index.html mini-app/app.js tests/calendar-utils.test.js tests/mode-utils.test.js
+git add -- mini-app/index.html mini-app/app.js tests/calendar-utils.test.js tests/mode-utils.test.js tests/navigation-integration.test.js
 git commit -m "feat: start navigation from planned routes"
 ```
 
@@ -453,7 +537,7 @@ git commit -m "feat: start navigation from planned routes"
 - Modify: `mini-app/app.js`
 - Modify: `mini-app/style.css`
 - Modify: `tests/tracking-session.test.js`
-- Modify: relevant production regression test file under `tests/`
+- Modify: `tests/navigation-integration.test.js`
 
 **Interfaces:**
 - Produces: planned-route layer lifecycle independent from recorded segment layers
@@ -462,10 +546,13 @@ git commit -m "feat: start navigation from planned routes"
 
 - [ ] **Step 1: Write failing layer tests**
 
-Use the production integration harness or source-level regression helpers to
-assert distinct planned and recorded styles, one recorded polyline per segment,
+Use the production VM integration harness to execute the real layer handlers
+and assert distinct planned and recorded styles, one recorded polyline per segment,
 no flattened polyline across segments, planned-layer retention on pause/resume,
 and cleanup only on successful finish or explicit delete.
+
+Assert the heading marker updates for a finite numeric heading and ignores
+`null`, `NaN`, and `Infinity`.
 
 - [ ] **Step 2: Run layer tests and verify RED**
 
@@ -490,7 +577,7 @@ Expected: new layer tests and existing map regressions pass.
 Run:
 
 ```text
-git add -- mini-app/app.js mini-app/style.css tests
+git add -- mini-app/app.js mini-app/style.css tests/navigation-integration.test.js tests/tracking-session.test.js
 git commit -m "feat: separate planned and recorded route layers"
 ```
 
@@ -501,7 +588,7 @@ git commit -m "feat: separate planned and recorded route layers"
 - Modify: `mini-app/style.css`
 - Modify: `mini-app/app.js`
 - Modify: `tests/tracking-session.test.js`
-- Modify: relevant DOM regression test under `tests/`
+- Modify: `tests/navigation-integration.test.js`
 
 **Interfaces:**
 - Produces: route name, navigation status, progress, remaining, deviation, and gap count UI
@@ -514,6 +601,10 @@ Assert route names enter the DOM through `textContent`, free tracking hides
 navigation stats, recovery includes name/progress/remaining/status, and haptic
 runs once for a state transition but not subsequent off-route points. Run the
 same transition without Telegram HapticFeedback and assert no error.
+
+Assert the displayed system-gap count equals `session.interruptionCount`.
+Create a pause/resume segment boundary and verify it does not increment this
+count; trigger one system interruption and verify it increments once.
 
 - [ ] **Step 2: Run UI tests and verify RED**
 
@@ -551,7 +642,7 @@ Expected: zero failures.
 Run:
 
 ```text
-git add -- mini-app/index.html mini-app/style.css mini-app/app.js tests
+git add -- mini-app/index.html mini-app/style.css mini-app/app.js tests/navigation-integration.test.js tests/tracking-session.test.js
 git commit -m "feat: show recoverable navigation status"
 ```
 
@@ -567,10 +658,19 @@ git commit -m "feat: show recoverable navigation status"
 
 - [ ] **Step 1: Add the complete lifecycle test**
 
-Use production modules to open a closed planned route, start, accept start
+Use production modules and the VM app harness to open a closed planned route, start, accept start
 samples, advance, transition off-route and back, interrupt, restore, continue,
 complete the planned route, accept additional GPS points, finish, and assert
 the recorded points, GPS distance, and GPX contain only GPS segments.
+
+Dispatch `visibilitychange` after setting the document to hidden, persist the
+interrupted session, discard the first VM context to simulate a full reload,
+and create a second app context against the same fake IndexedDB store. Assert
+restoration of the copied planned route, progress, status, and each separate
+GPS segment. Add a paused-session reload case that restores UI and route state
+without calling `watchPosition`. After navigation becomes `completed`, accept
+at least two more GPS points before manual finish and assert they appear in
+recorded output.
 
 - [ ] **Step 2: Run the lifecycle test and verify RED if coverage exposes a gap**
 
@@ -616,7 +716,7 @@ still present.
 Run:
 
 ```text
-git add -- tests/tracking-session.test.js README.md
+git add -- tests/tracking-session.test.js tests/navigation-integration.test.js README.md
 git commit -m "test: cover route navigation lifecycle"
 ```
 
@@ -633,7 +733,19 @@ node --test tests/*.test.js
 
 Expected: Python count at least 520, JavaScript count above 470, zero failures.
 
-- [ ] **Step 9: Push without force**
+- [ ] **Step 9: Refresh master comparison**
+
+Run:
+
+```text
+git fetch origin master
+git rev-list --left-right --count origin/master...HEAD
+```
+
+Expected: the first count is final `behind_by` against freshly fetched
+`origin/master`.
+
+- [ ] **Step 10: Push without force**
 
 Run:
 
@@ -641,7 +753,7 @@ Run:
 git push -u origin feat/route-navigation-session
 ```
 
-- [ ] **Step 10: Collect final report evidence**
+- [ ] **Step 11: Collect final report evidence**
 
 Run:
 
@@ -656,3 +768,10 @@ Report the full SHA, test counts, `behind_by`, changed files, and compare URL:
 ```text
 https://github.com/plan177/RunRoute/compare/ef58ce3...<full-sha>
 ```
+
+The report must also confirm auto, manual, and saved-route navigation starts;
+free tracking with `navigation: null`; reload recovery; separation of planned
+and recorded layers; loop protection near the shared start/finish; off-route
+hysteresis; manual GPS finish after navigation completion; GPS-segment-only
+recorded distance and GPX; no backend changes; and no promise of guaranteed
+background tracking with a locked screen.
