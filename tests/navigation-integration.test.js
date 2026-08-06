@@ -341,6 +341,26 @@ test('saved route card keeps Open and adds Start action', () => {
     );
 });
 
+test('opening another saved route is blocked by an unfinished session', async () => {
+    const app = loadApp();
+    let fetches = 0;
+    const session = activeNavigationSession();
+    app.context.__controller = { session };
+    app.context.fetch = async () => {
+        fetches += 1;
+        return { ok: true, json: async () => ({}) };
+    };
+    app.evaluate('trackingController = __controller;');
+
+    await app.api.openSavedRoute('other-route');
+
+    assert.equal(fetches, 0);
+    assert.equal(
+        app.elements.get('tracking-recovery-modal').classList.contains('hidden'),
+        false
+    );
+});
+
 test('navigation module loads before tracking and app scripts', () => {
     const html = fs.readFileSync(
         path.join(__dirname, '../mini-app/index.html'),

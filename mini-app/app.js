@@ -2598,6 +2598,10 @@ function renderSavedRoutes() {
 
 async function openSavedRoute(routeId) {
     if (!isTelegramApp()) return;
+    if (trackingController && trackingController.session) {
+        showTrackingRecoveryModal();
+        return;
+    }
 
     const routeCard = document.querySelector('[data-route-id="' + routeId + '"]');
     const openBtn = routeCard ? routeCard.querySelector('.route-action-primary') : null;
@@ -3323,5 +3327,6 @@ window.RunRouteAppNavigation = Object.freeze({
     renderTrackingSession,
     updateTrackingHeading,
     showTrackingRecoveryModal,
-    renderSavedRoutes
+    renderSavedRoutes,
+    openSavedRoute
 });
