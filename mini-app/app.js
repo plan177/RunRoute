@@ -1250,6 +1250,9 @@ function showRouteButtons(mode) {
         document.getElementById('regenerate-btn').classList.remove('hidden');
         document.getElementById('save-route-btn').classList.remove('hidden');
         document.getElementById('generate-btn').classList.remove('hidden');
+        // After successful route build, hide build button, keep start button visible
+        document.getElementById('generate-btn').classList.add('hidden');
+        document.getElementById('navigation-start-btn').classList.remove('hidden');
     }
 }
 
@@ -1749,9 +1752,37 @@ async function toggleTrackingPause() {
 async function stopTracking() {
     const route = await trackingController.finish();
     if (!route) {
-        showTrackingWarning('Недостаточно GPS-точек. Сессия сохранена; продолжите запись или удалите её.');
+        // Show proper dialog when insufficient GPS points - the original requirements
+        const summary = 'Недостаточно GPS-точек… продолжите запись или завершите без сохранения';
+        const result = await showConfirmModal(summary, {
+            yesText: 'Продолжить запись',
+            noText: 'Завершить без сохранения'
+        });
+
+        if (result === 'yes') {
+            // Continue recording - just return to exit the function
+            return true;
+        } else if (result === 'no') {
+            // Finish without saving - proper cleanup as specified in requirements
+            const currentSession = trackingController.session;
+            if (currentSession) {
+                // Stop GPS watch and Wake Lock
+                await trackingController.pause();
+                // Delete unfinished session from IndexedDB
+                if (trackingController.store) {
+                    await trackingController.store.clear();
+                }
+                // Reset tracking state
+                trackingController.session = null;
+                // Return to normal route screen
+                showRouteButtons();
+                return true;
+            }
+        }
         return false;
     }
+
+    // Normal flow when route was successfully built
     if (routeMode !== 'track') {
         document.querySelector('.mode-btn[data-mode="track"]').click();
     }
@@ -1759,7 +1790,7 @@ async function stopTracking() {
     clearTrackingLayers();
     clearPlannedRoute();
     displayRoute(currentRoute);
-    showRouteButtons('track');
+    showRouteButtons();
     return true;
 }
 
