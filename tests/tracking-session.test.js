@@ -82,6 +82,45 @@ function fakeWakeLock() {
     };
 }
 
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+function wakeSentinel() {
+    const listeners = {};
+    return {
+        released: false,
+        addEventListener(name, fn) { listeners[name] = fn; },
+        async release() {
+            this.released = true;
+            if (listeners.release) listeners.release();
+        },
+        unexpectedRelease() {
+            this.released = true;
+            if (listeners.release) listeners.release();
+        }
+    };
+}
+
+function deferredWakeLock() {
+    const requests = [];
+    return {
+        requests,
+        request(kind) {
+            assert.equal(kind, 'screen');
+            const pending = deferred();
+            requests.push(pending);
+            return pending.promise;
+        }
+    };
+}
+
 describe('tracking session model', () => {
     it('creates a new active versioned session', () => {
         const session = Tracking.createSession({ now: BASE, id: 'session-1' });
@@ -261,6 +300,103 @@ describe('controller lifecycle and persistence', () => {
         assert.ok(writes[1] > writes[0]);
     });
 
+    it('waits for pending save before clear and cannot restore a deleted session', async () => {
+        const pendingSave = deferred();
+        const events = [];
+        let persisted = null;
+        const store = {
+            async load() { return persisted; },
+            save(session) {
+                events.push('save_started');
+                return pendingSave.promise.then(() => {
+                    persisted = structuredClone(session);
+                    events.push('save_finished');
+                });
+            },
+            async clear() {
+                events.push('clear');
+                persisted = null;
+            }
+        };
+        const controller = new Tracking.TrackingController({
+            store, geolocation: fakeGeo(), now: () => BASE
+        });
+
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const deletePromise = controller.delete();
+        assert.deepEqual(events, ['save_started']);
+
+        pendingSave.resolve();
+        await Promise.all([startPromise, deletePromise]);
+        assert.deepEqual(events, ['save_started', 'save_finished', 'clear']);
+        assert.equal(await controller.restore(), null);
+        assert.equal(controller.session, null);
+        assert.equal(persisted, null);
+    });
+
+    it('deletes safely immediately after an accepted GPS point', async () => {
+        const pointSave = deferred();
+        const events = [];
+        let saveCount = 0;
+        let persisted = null;
+        const store = {
+            async load() { return persisted; },
+            save(session) {
+                saveCount += 1;
+                if (saveCount === 1) {
+                    persisted = structuredClone(session);
+                    return Promise.resolve();
+                }
+                events.push('point_save_started');
+                return pointSave.promise.then(() => {
+                    persisted = structuredClone(session);
+                    events.push('point_save_finished');
+                });
+            },
+            async clear() {
+                events.push('clear');
+                persisted = null;
+            }
+        };
+        const geo = fakeGeo();
+        const controller = new Tracking.TrackingController({
+            store, geolocation: geo, now: () => BASE
+        });
+        await controller.start('s');
+        geo.emit(point(55, 37, BASE + 1000));
+        await Promise.resolve();
+
+        const deletePromise = controller.delete();
+        pointSave.resolve();
+        await deletePromise;
+
+        assert.deepEqual(events, ['point_save_started', 'point_save_finished', 'clear']);
+        assert.equal(await controller.restore(), null);
+        assert.equal(persisted, null);
+    });
+
+    it('a rejected save does not block delete or a later start', async () => {
+        let saves = 0;
+        let clears = 0;
+        const store = {
+            async load() { return null; },
+            async save() {
+                saves += 1;
+                if (saves === 1) throw new Error('write_failed');
+            },
+            async clear() { clears += 1; }
+        };
+        const controller = new Tracking.TrackingController({
+            store, geolocation: fakeGeo(), now: () => BASE
+        });
+        await assert.rejects(controller.start('first'), /write_failed/);
+        await controller.delete();
+        await controller.start('second');
+        assert.equal(clears, 1);
+        assert.equal(saves, 2);
+    });
+
     it('requests Wake Lock on start and resume', async () => {
         const wake = fakeWakeLock();
         const controller = new Tracking.TrackingController({
@@ -283,6 +419,130 @@ describe('controller lifecycle and persistence', () => {
         await Promise.resolve();
         await Promise.resolve();
         assert.equal(wake.sentinels.length, 2);
+    });
+
+    it('releases a request that resolves after pause', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake, now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const pausePromise = controller.pause();
+        const late = wakeSentinel();
+        wake.requests[0].resolve(late);
+        await Promise.all([startPromise, pausePromise]);
+        assert.equal(late.released, true);
+        assert.equal(controller.wakeSentinel, null);
+    });
+
+    it('releases a request that resolves after hidden interruption', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake,
+            visibility: () => 'visible', now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const hiddenPromise = controller.handleVisibility('hidden');
+        const late = wakeSentinel();
+        wake.requests[0].resolve(late);
+        await Promise.all([startPromise, hiddenPromise]);
+        assert.equal(late.released, true);
+        assert.equal(controller.session.status, 'interrupted');
+    });
+
+    it('releases a request that resolves after finish', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake, now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const finishPromise = controller.finish();
+        const late = wakeSentinel();
+        wake.requests[0].resolve(late);
+        await Promise.all([startPromise, finishPromise]);
+        assert.equal(late.released, true);
+        assert.equal(controller.wakeSentinel, null);
+    });
+
+    it('releases a request that resolves after delete', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake, now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const deletePromise = controller.delete();
+        const late = wakeSentinel();
+        wake.requests[0].resolve(late);
+        await Promise.all([startPromise, deletePromise]);
+        assert.equal(late.released, true);
+        assert.equal(controller.wakeSentinel, null);
+    });
+
+    it('coalesces pageshow events while a Wake Lock request is pending', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake,
+            visibility: () => 'visible', now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const pageShows = [
+            controller.handlePageShow(),
+            controller.handlePageShow(),
+            controller.handlePageShow()
+        ];
+        assert.equal(wake.requests.length, 1);
+        wake.requests[0].resolve(wakeSentinel());
+        await Promise.all([startPromise, ...pageShows]);
+        assert.equal(wake.requests.length, 1);
+    });
+
+    it('allows one new Wake Lock request after resume', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake, now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const first = wakeSentinel();
+        wake.requests[0].resolve(first);
+        await startPromise;
+        await controller.pause();
+        const resumePromise = controller.resume();
+        await Promise.resolve();
+        assert.equal(wake.requests.length, 2);
+        wake.requests[1].resolve(wakeSentinel());
+        await resumePromise;
+    });
+
+    it('does not let an old lifecycle sentinel replace the resumed sentinel', async () => {
+        const wake = deferredWakeLock();
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: fakeGeo(), wakeLock: wake, now: () => BASE
+        });
+        const startPromise = controller.start('s');
+        await Promise.resolve();
+        const pausePromise = controller.pause();
+        const resumePromise = controller.resume();
+        assert.equal(wake.requests.length, 1);
+
+        const oldSentinel = wakeSentinel();
+        wake.requests[0].resolve(oldSentinel);
+        for (let i = 0; i < 5 && wake.requests.length < 2; i += 1) {
+            await Promise.resolve();
+        }
+        assert.equal(wake.requests.length, 2);
+        const newSentinel = wakeSentinel();
+        wake.requests[1].resolve(newSentinel);
+        await Promise.all([startPromise, pausePromise, resumePromise]);
+
+        assert.equal(oldSentinel.released, true);
+        assert.equal(controller.wakeSentinel, newSentinel);
+        assert.equal(newSentinel.released, false);
     });
 
     it('releases Wake Lock on pause and finish', async () => {

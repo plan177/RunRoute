@@ -384,7 +384,12 @@
             this.session = null;
             this.watchId = null;
             this.wakeSentinel = null;
+            this.wakeRequestPromise = null;
+            this.wakeRequestGeneration = null;
+            this.wakeGeneration = 0;
             this.writeQueue = Promise.resolve();
+            this.persistenceEnabled = true;
+            this.acceptingPoints = false;
             this.permissionDenied = false;
         }
 
@@ -393,9 +398,12 @@
         }
 
         _persist() {
-            if (!this.session || !this.store) return this.writeQueue;
+            if (!this.persistenceEnabled || !this.session || !this.store) {
+                return this.writeQueue;
+            }
             const snapshot = copy(this.session);
-            this.writeQueue = this.writeQueue.then(() => this.store.save(snapshot));
+            const save = () => this.store.save(snapshot);
+            this.writeQueue = this.writeQueue.then(save, save);
             return this.writeQueue;
         }
 
@@ -414,6 +422,7 @@
             }
             this.session = restored.status === 'active'
                 ? interruptSession(restored, this.now()) : restored;
+            this.acceptingPoints = false;
             if (restored.status === 'active') await this._persist();
             this._notify();
             return copy(this.session);
@@ -425,6 +434,9 @@
                 this.onGpsError('unsupported');
                 return null;
             }
+            this.persistenceEnabled = true;
+            this.acceptingPoints = true;
+            this.wakeGeneration += 1;
             this.session = createSession({ now: this.now(), id });
             this.permissionDenied = false;
             this._notify();
@@ -440,7 +452,8 @@
                 this.session.status !== 'active' || !this.geolocation) return;
             this.watchId = this.geolocation.watchPosition(
                 position => {
-                    if (!this.session || this.session.status !== 'active') return;
+                    if (!this.acceptingPoints || !this.session ||
+                        this.session.status !== 'active') return;
                     const coords = position.coords || {};
                     const result = acceptPoint(this.session, {
                         lat: coords.latitude !== undefined ? coords.latitude : coords.lat,
@@ -457,6 +470,8 @@
                     const code = gpsErrorCode(error);
                     if (code === 'permission_denied') {
                         this.permissionDenied = true;
+                        this.acceptingPoints = false;
+                        this.wakeGeneration += 1;
                         this._stopWatch();
                         if (this.session && this.session.status === 'active') {
                             this.session = interruptSession(this.session, this.now());
@@ -486,22 +501,59 @@
                 return;
             }
             if (this.wakeSentinel && !this.wakeSentinel.released) return;
-            try {
-                const sentinel = await this.wakeLock.request('screen');
+            const generation = this.wakeGeneration;
+            if (this.wakeRequestPromise) {
+                if (this.wakeRequestGeneration === generation) {
+                    return this.wakeRequestPromise;
+                }
+                return this.wakeRequestPromise
+                    .catch(() => null)
+                    .then(() => this._requestWakeLock());
+            }
+
+            let requestPromise;
+            requestPromise = (async () => {
+                let sentinel;
+                try {
+                    sentinel = await this.wakeLock.request('screen');
+                } catch (_) {
+                    if (generation === this.wakeGeneration) {
+                        this.onWarning('wake_lock_unavailable');
+                    }
+                    return null;
+                } finally {
+                    if (this.wakeRequestPromise === requestPromise) {
+                        this.wakeRequestPromise = null;
+                        this.wakeRequestGeneration = null;
+                    }
+                }
+
+                if (generation !== this.wakeGeneration || !this.session ||
+                    this.session.status !== 'active' ||
+                    this.visibility() !== 'visible') {
+                    if (sentinel && !sentinel.released && sentinel.release) {
+                        try { await sentinel.release(); } catch (_) {}
+                    }
+                    return null;
+                }
+
                 this.wakeSentinel = sentinel;
                 if (sentinel && sentinel.addEventListener) {
                     sentinel.addEventListener('release', () => {
                         if (this.wakeSentinel !== sentinel) return;
                         this.wakeSentinel = null;
-                        if (this.session && this.session.status === 'active' &&
+                        if (generation === this.wakeGeneration && this.session &&
+                            this.session.status === 'active' &&
                             this.visibility() === 'visible') {
                             this._requestWakeLock();
                         }
                     });
                 }
-            } catch (_) {
-                this.onWarning('wake_lock_unavailable');
-            }
+                return sentinel;
+            })();
+            this.wakeRequestPromise = requestPromise;
+            this.wakeRequestGeneration = generation;
+            return requestPromise;
         }
 
         async _releaseWakeLock() {
@@ -514,6 +566,8 @@
 
         async pause() {
             if (!this.session) return null;
+            this.acceptingPoints = false;
+            this.wakeGeneration += 1;
             this.session = pauseSession(this.session, this.now());
             this._stopWatch();
             await this._releaseWakeLock();
@@ -524,7 +578,9 @@
 
         async resume() {
             if (!this.session) return null;
+            this.wakeGeneration += 1;
             this.session = resumeSession(this.session, this.now());
+            this.acceptingPoints = this.session.status === 'active';
             this.permissionDenied = false;
             this._notify();
             const persisted = this._persist();
@@ -536,6 +592,8 @@
 
         async interrupt() {
             if (!this.session) return null;
+            this.acceptingPoints = false;
+            this.wakeGeneration += 1;
             this.session = interruptSession(this.session, this.now());
             this._stopWatch();
             await this._releaseWakeLock();
@@ -563,6 +621,8 @@
 
         async finish() {
             if (!this.session) return null;
+            this.acceptingPoints = false;
+            this.wakeGeneration += 1;
             this._stopWatch();
             await this._releaseWakeLock();
             const route = buildTrackingRoute(
@@ -582,10 +642,20 @@
         }
 
         async delete() {
+            this.acceptingPoints = false;
+            this.persistenceEnabled = false;
+            this.wakeGeneration += 1;
             this._stopWatch();
             await this._releaseWakeLock();
+            const pendingWakeRequest = this.wakeRequestPromise;
+            const pendingWrites = this.writeQueue;
+            await pendingWrites.catch(() => undefined);
             if (this.store) await this.store.clear();
+            if (pendingWakeRequest) await pendingWakeRequest.catch(() => undefined);
+            await this._releaseWakeLock();
             this.session = null;
+            this.writeQueue = Promise.resolve();
+            this.persistenceEnabled = true;
             this._notify();
         }
     }
