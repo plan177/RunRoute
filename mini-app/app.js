@@ -11,8 +11,14 @@ let selectedLapDist = 100; // 100, 200, 400
 // === Live Tracking ===
 let tracking = false;
 let trackingMarker = null;
+let trackingHeadingMarker = null;
 let trackingController = null;
 let trackingSegmentLayers = [];
+let navigationRoute = null;
+let plannedRouteLayer = null;
+let navigationStartPromise = null;
+let savedRouteStartPromise = null;
+let lastNavigationStatus = null;
 
 // init moved to bottom of file
 
@@ -267,6 +273,7 @@ function updateUIForMode() {
     document.getElementById('regenerate-btn').classList.add('hidden');
     document.getElementById('share-btn').classList.add('hidden');
     document.getElementById('save-route-btn').classList.add('hidden');
+    document.getElementById('navigation-start-btn').classList.add('hidden');
 }
 
 function clearManualMode(clearGenerated = true) {
@@ -292,6 +299,7 @@ function clearGeneratedRoute() {
     document.getElementById('regenerate-btn').classList.add('hidden');
     document.getElementById('share-btn').classList.add('hidden');
     document.getElementById('save-route-btn').classList.add('hidden');
+    document.getElementById('navigation-start-btn').classList.add('hidden');
 }
 
 function updateManualCount() {
@@ -1229,6 +1237,7 @@ async function generateManualRoute() {
 function showRouteButtons(mode) {
     document.getElementById('route-info').classList.remove('hidden');
     document.getElementById('share-btn').classList.remove('hidden');
+    document.getElementById('navigation-start-btn').classList.remove('hidden');
     if (mode === 'saved') {
         document.getElementById('regenerate-btn').classList.add('hidden');
         document.getElementById('save-route-btn').classList.add('hidden');
@@ -1475,6 +1484,50 @@ function clearTrackingLayers() {
     for (const layer of trackingSegmentLayers) map.removeLayer(layer);
     trackingSegmentLayers = [];
     if (trackingMarker) { map.removeLayer(trackingMarker); trackingMarker = null; }
+    if (trackingHeadingMarker) {
+        map.removeLayer(trackingHeadingMarker);
+        trackingHeadingMarker = null;
+    }
+}
+
+function clearPlannedRoute() {
+    if (plannedRouteLayer) {
+        map.removeLayer(plannedRouteLayer);
+        plannedRouteLayer = null;
+    }
+    navigationRoute = null;
+    lastNavigationStatus = null;
+}
+
+function displayPlannedRoute(route) {
+    if (plannedRouteLayer) map.removeLayer(plannedRouteLayer);
+    plannedRouteLayer = L.polyline(
+        route.points.map(point => [point.lat, point.lng]),
+        { color: '#6EA8FE', weight: 5, opacity: 0.8 }
+    ).addTo(map);
+}
+
+function updateTrackingHeading(position) {
+    if (!position || !Number.isFinite(position.lat) ||
+        !Number.isFinite(position.lng) || !Number.isFinite(position.heading)) {
+        return;
+    }
+    const icon = L.divIcon({
+        className: 'tracking-heading-icon',
+        html: '<span style="transform:rotate(' + position.heading + 'deg)"></span>',
+        iconSize: [24, 24],
+        iconAnchor: [12, 12]
+    });
+    if (!trackingHeadingMarker) {
+        trackingHeadingMarker = L.marker([position.lat, position.lng], {
+            icon,
+            interactive: false
+        }).addTo(map);
+        return;
+    }
+    trackingHeadingMarker
+        .setLatLng([position.lat, position.lng])
+        .setIcon(icon);
 }
 
 function renderTrackingSegments(session) {
@@ -1508,10 +1561,35 @@ function renderTrackingSession(session) {
     finish.classList.toggle('hidden', !session);
     if (!session) {
         document.getElementById('track-status').textContent = 'GPS-трекинг маршрута в реальном времени';
+        document.getElementById('navigation-stats').classList.add('hidden');
+        lastNavigationStatus = null;
         clearTrackingLayers();
         return;
     }
     pause.textContent = session.status === 'active' ? 'Пауза' : 'Продолжить';
+    if (session.navigation) {
+        const restoredRoute = session.navigation.route;
+        if (!navigationRoute ||
+            navigationRoute.source !== restoredRoute.source ||
+            navigationRoute.savedRouteId !== restoredRoute.savedRouteId) {
+            navigationRoute = RunRouteNavigation.validatePlannedRoute(restoredRoute);
+            displayPlannedRoute(navigationRoute);
+        }
+        if (session.navigation.status === 'off_route' &&
+            lastNavigationStatus !== 'off_route') {
+            try {
+                const haptic = window.Telegram && window.Telegram.WebApp &&
+                    window.Telegram.WebApp.HapticFeedback;
+                if (haptic && typeof haptic.notificationOccurred === 'function') {
+                    haptic.notificationOccurred('warning');
+                }
+            } catch (_) {}
+        }
+        lastNavigationStatus = session.navigation.status;
+    } else {
+        document.getElementById('navigation-stats').classList.add('hidden');
+        lastNavigationStatus = null;
+    }
     renderTrackingSegments(session);
     updateTrackingStats();
 }
@@ -1526,6 +1604,54 @@ function updateTrackingStats() {
     document.getElementById('track-status').textContent =
         trackingStatusLabel(session.status) + ' · ' +
         formatTrackingElapsed(elapsed) + ' · ' + distance.toFixed(2) + ' км' + breaks;
+    const stats = document.getElementById('navigation-stats');
+    if (!session.navigation) {
+        stats.classList.add('hidden');
+        return;
+    }
+    const navigation = session.navigation;
+    const metrics = RunRouteNavigation.buildCumulativeDistances(
+        navigation.route.points
+    );
+    const percent = metrics.totalM > 0 ?
+        Math.min(100, navigation.progressM / metrics.totalM * 100) : 0;
+    const labels = {
+        approaching_start: 'Подойдите к старту',
+        on_route: 'На маршруте',
+        off_route: 'Вы отклонились от маршрута',
+        completed: 'Маршрут пройден'
+    };
+    document.getElementById('navigation-route-name').textContent =
+        navigation.route.name;
+    document.getElementById('navigation-status').textContent =
+        labels[navigation.status] || '';
+    document.getElementById('navigation-progress').textContent =
+        percent.toFixed(0) + '%';
+    document.getElementById('navigation-remaining').textContent =
+        (navigation.remainingM / 1000).toFixed(2) + ' км';
+    const effectiveDeviation = Math.max(
+        0,
+        navigation.distanceFromRouteM -
+            (session.lastValidPoint ? session.lastValidPoint.accuracy : 0)
+    );
+    const deviation = document.getElementById('navigation-deviation');
+    if (navigation.status === 'approaching_start' && session.lastValidPoint) {
+        const startDistanceM = RunRouteNavigation.distanceBetweenPoints(
+            session.lastValidPoint,
+            navigation.route.points[0]
+        );
+        deviation.textContent = 'До старта: ' + Math.round(startDistanceM) + ' м';
+        deviation.classList.remove('hidden');
+    } else if (navigation.status === 'off_route' || effectiveDeviation >= 35) {
+        deviation.textContent = 'До маршрута: ' +
+            Math.round(navigation.distanceFromRouteM) + ' м';
+        deviation.classList.remove('hidden');
+    } else {
+        deviation.classList.add('hidden');
+    }
+    document.getElementById('navigation-breaks').textContent =
+        'Системных разрывов: ' + session.interruptionCount;
+    stats.classList.remove('hidden');
 }
 
 function showTrackingWarning(message) {
@@ -1546,11 +1672,71 @@ function handleTrackingGpsError(code) {
 }
 
 async function startTracking() {
+    return startFreeTracking();
+}
+
+async function startFreeTracking() {
     if (trackingController.session) {
         showTrackingRecoveryModal();
         return;
     }
-    await trackingController.start();
+    await trackingController.start({ navigation: null });
+}
+
+function buildNavigationSnapshot(route, metadata) {
+    const source = metadata && metadata.source ?
+        metadata.source :
+        (route && route.source === 'saved' ? 'saved' : routeMode);
+    const savedRouteId = source === 'saved' ?
+        ((metadata && metadata.savedRouteId) || route.saved_route_id || null) : null;
+    const name = (metadata && metadata.name) || route.name ||
+        (source === 'manual' ? 'Ручной маршрут' :
+            source === 'saved' ? 'Сохранённый маршрут' : 'Автоматический маршрут');
+    return RunRouteNavigation.validatePlannedRoute({
+        source,
+        savedRouteId,
+        name,
+        points: route && route.points,
+        distanceKm: route && route.distance_km
+    });
+}
+
+function startNavigationSession(route, metadata) {
+    if (navigationStartPromise) return navigationStartPromise;
+    navigationStartPromise = (async () => {
+        if (!trackingController) return null;
+        if (trackingController.session) {
+            showTrackingRecoveryModal();
+            return null;
+        }
+        if (!navigator.geolocation ||
+            typeof navigator.geolocation.watchPosition !== 'function') {
+            handleTrackingGpsError('unsupported');
+            return null;
+        }
+        const snapshot = buildNavigationSnapshot(route || currentRoute, metadata);
+        if (!snapshot) {
+            showTrackingWarning('Маршрут содержит некорректные данные.');
+            return null;
+        }
+        const navigation = RunRouteNavigation.createNavigationState(snapshot);
+        if (!navigation) {
+            showTrackingWarning('Маршрут содержит некорректные данные.');
+            return null;
+        }
+        navigationRoute = snapshot;
+        if (routeLayer) {
+            map.removeLayer(routeLayer);
+            routeLayer = null;
+        }
+        displayPlannedRoute(snapshot);
+        routeMode = 'track';
+        updateUIForMode();
+        return trackingController.start({ navigation });
+    })().finally(() => {
+        navigationStartPromise = null;
+    });
+    return navigationStartPromise;
 }
 
 async function toggleTrackingPause() {
@@ -1571,6 +1757,7 @@ async function stopTracking() {
     }
     currentRoute = route;
     clearTrackingLayers();
+    clearPlannedRoute();
     displayRoute(currentRoute);
     showRouteButtons('track');
     return true;
@@ -1580,8 +1767,27 @@ function showTrackingRecoveryModal() {
     const session = trackingController.session;
     if (!session) return;
     const summary = document.getElementById('tracking-recovery-summary');
-    summary.textContent = trackingStatusLabel(session.status) + ' · ' +
-        RunRouteTracking.sessionDistanceKm(session).toFixed(2) + ' км';
+    if (session.navigation) {
+        const navigation = session.navigation;
+        const metrics = RunRouteNavigation.buildCumulativeDistances(
+            navigation.route.points
+        );
+        const percent = metrics.totalM > 0 ?
+            Math.min(100, navigation.progressM / metrics.totalM * 100) : 0;
+        const labels = {
+            approaching_start: 'Подойдите к старту',
+            on_route: 'На маршруте',
+            off_route: 'Вы отклонились от маршрута',
+            completed: 'Маршрут пройден'
+        };
+        summary.textContent = navigation.route.name + ' · ' +
+            labels[navigation.status] + ' · ' +
+            percent.toFixed(0) + '% · осталось ' +
+            (navigation.remainingM / 1000).toFixed(2) + ' км';
+    } else {
+        summary.textContent = trackingStatusLabel(session.status) + ' · ' +
+            RunRouteTracking.sessionDistanceKm(session).toFixed(2) + ' км';
+    }
     document.getElementById('tracking-recovery-modal').classList.remove('hidden');
 }
 
@@ -1603,6 +1809,7 @@ async function deleteRecoveredTracking() {
     await trackingController.delete();
     hideTrackingRecoveryModal();
     clearTrackingLayers();
+    clearPlannedRoute();
 }
 
 async function initTracking() {
@@ -1616,9 +1823,14 @@ async function initTracking() {
         onWarning: () => showTrackingWarning(
             'Чтобы запись не прерывалась, не блокируйте экран'
         ),
-        onGpsError: handleTrackingGpsError
+        onGpsError: handleTrackingGpsError,
+        onPosition: updateTrackingHeading
     });
     document.getElementById('track-start-btn').addEventListener('click', startTracking);
+    document.getElementById('navigation-start-btn').addEventListener(
+        'click',
+        () => startNavigationSession()
+    );
     document.getElementById('track-pause-btn').addEventListener('click', toggleTrackingPause);
     document.getElementById('track-stop-btn').addEventListener('click', stopTracking);
     document.getElementById('tracking-recovery-continue').addEventListener('click', continueRecoveredTracking);
@@ -2357,6 +2569,12 @@ function renderSavedRoutes() {
         openBtn.addEventListener('click', () => openSavedRoute(route.id));
         actions.appendChild(openBtn);
 
+        const startBtn = document.createElement('button');
+        startBtn.textContent = 'Начать';
+        startBtn.className = 'route-action-start';
+        startBtn.addEventListener('click', () => startSavedRouteNavigation(route.id));
+        actions.appendChild(startBtn);
+
         const planBtn = document.createElement('button');
         planBtn.textContent = 'Запланировать';
         planBtn.addEventListener('click', () => planRunWithRoute(route.id));
@@ -2421,6 +2639,43 @@ async function openSavedRoute(routeId) {
     } finally {
         if (openBtn) { openBtn.disabled = false; openBtn.textContent = 'Открыть'; }
     }
+}
+
+function startSavedRouteNavigation(routeId) {
+    if (savedRouteStartPromise) return savedRouteStartPromise;
+    savedRouteStartPromise = (async () => {
+        if (trackingController && trackingController.session) {
+            showTrackingRecoveryModal();
+            return null;
+        }
+        try {
+            const resp = await fetch(apiUrl(buildRouteDetailUrl(routeId)), {
+                headers: getApiHeaders()
+            });
+            if (!resp.ok) throw new Error(classifyHttpError(resp.status));
+            const route = validateSavedRouteForDisplay(await resp.json());
+            const nextRoute = buildCurrentRouteFromApi(route, makeGPX);
+            document.getElementById('calendar-modal').classList.add('hidden');
+            await new Promise(resolve => {
+                requestAnimationFrame(() => requestAnimationFrame(resolve));
+            });
+            map.invalidateSize();
+            currentRoute = nextRoute;
+            displayRoute(currentRoute);
+            showRouteButtons('saved');
+            return startNavigationSession(currentRoute, {
+                source: 'saved',
+                savedRouteId: route.id,
+                name: route.name
+            });
+        } catch (error) {
+            showToast(getOpenSavedRouteErrorMessage(error));
+            return null;
+        }
+    })().finally(() => {
+        savedRouteStartPromise = null;
+    });
+    return savedRouteStartPromise;
 }
 
 function renameSavedRoute(routeId, currentName) {
@@ -3059,4 +3314,14 @@ document.addEventListener('DOMContentLoaded', () => {
     loadCurrentUser();
     initTracking();
     updateUIForMode();
+});
+
+window.RunRouteAppNavigation = Object.freeze({
+    startNavigationSession,
+    startFreeTracking,
+    startSavedRouteNavigation,
+    renderTrackingSession,
+    updateTrackingHeading,
+    showTrackingRecoveryModal,
+    renderSavedRoutes
 });

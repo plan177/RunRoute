@@ -391,6 +391,7 @@
             this.onChange = opts.onChange || (() => {});
             this.onWarning = opts.onWarning || (() => {});
             this.onGpsError = opts.onGpsError || (() => {});
+            this.onPosition = opts.onPosition || (() => {});
             this.session = null;
             this.watchId = null;
             this.wakeSentinel = null;
@@ -487,6 +488,13 @@
                             this.session.lastAcceptedAt,
                             { previousAcceptedAt }
                         );
+                    }
+                    if (finite(coords.heading)) {
+                        this.onPosition({
+                            lat: this.session.lastValidPoint.lat,
+                            lng: this.session.lastValidPoint.lng,
+                            heading: coords.heading
+                        });
                     }
                     this._notify();
                     this._persist();

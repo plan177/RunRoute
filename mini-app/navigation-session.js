@@ -330,6 +330,7 @@
 
     return Object.freeze({
         validatePlannedRoute,
+        distanceBetweenPoints: distanceM,
         buildCumulativeDistances,
         projectPointToSegment,
         findNearestProjection,

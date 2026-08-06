@@ -187,6 +187,16 @@
                     </svg>
                     <span>GPS-трекинг маршрута в реальном времени</span>
                 </div>
+                <div id="navigation-stats" class="navigation-stats hidden">
+                    <div id="navigation-route-name" class="navigation-route-name"></div>
+                    <div id="navigation-status"></div>
+                    <div class="navigation-metrics">
+                        <span>Пройдено: <strong id="navigation-progress">0%</strong></span>
+                        <span>Осталось: <strong id="navigation-remaining">0.00 км</strong></span>
+                    </div>
+                    <div id="navigation-deviation" class="hidden"></div>
+                    <div id="navigation-breaks">Системных разрывов: 0</div>
+                </div>
                 <div class="btn-row">
                     <button id="track-start-btn" class="btn-track-start">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -214,6 +224,9 @@
                         <polygon points="10 8 16 12 10 16 10 8"/>
                     </svg>
                     Построить маршрут
+                </button>
+                <button id="navigation-start-btn" class="btn-primary hidden">
+                    Начать пробежку
                 </button>
                 <div class="btn-row">
                     <button id="regenerate-btn" class="btn-secondary hidden">
@@ -827,6 +840,7 @@
     <script src="lobby-controller.js"></script>
     <script src="public-profile-lobbies.js"></script>
     <script src="directory-controller.js"></script>
+    <script src="navigation-session.js"></script>
     <script src="tracking-session.js"></script>
     <script src="app.js"></script>
 </body>
