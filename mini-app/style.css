@@ -627,6 +627,36 @@ body {
     line-height: 1.35;
 }
 
+.navigation-stats {
+    display: grid;
+    gap: 6px;
+    margin: 10px 0;
+    padding: 10px;
+    border: 1px solid rgba(110, 168, 254, 0.45);
+    border-radius: 10px;
+}
+
+.navigation-route-name {
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+
+.navigation-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+}
+
+.tracking-heading-icon span {
+    display: block;
+    width: 0;
+    height: 0;
+    border-right: 7px solid transparent;
+    border-bottom: 18px solid #39ff14;
+    border-left: 7px solid transparent;
+    transform-origin: 50% 50%;
+}
+
 .btn-primary {
     width: 100%;
     display: flex;

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const Tracking = require('../mini-app/tracking-session.js');
+const Navigation = require('../mini-app/navigation-session.js');
 
 const BASE = 1_700_000_000_000;
 
@@ -15,6 +16,19 @@ function accepted(session, p) {
     const result = Tracking.acceptPoint(session, p);
     assert.equal(result.accepted, true);
     return result.session;
+}
+
+function plannedNavigation(source = 'auto') {
+    return Navigation.createNavigationState({
+        source,
+        savedRouteId: source === 'saved' ? 'saved-123' : null,
+        name: source === 'saved' ? 'Сохранённый маршрут' : 'Маршрут',
+        points: [
+            { lat: 55, lng: 37 },
+            { lat: 55.001, lng: 37.001 }
+        ],
+        distanceKm: 0.13
+    });
 }
 
 function fakeStore(initial = null) {
@@ -122,6 +136,58 @@ function deferredWakeLock() {
 }
 
 describe('tracking session model', () => {
+    it('uses version 2 and stores null navigation for free tracking', () => {
+        const session = Tracking.createSession({ now: BASE, id: 'free' });
+        assert.equal(Tracking.SESSION_VERSION, 2);
+        assert.equal(session.navigation, null);
+    });
+
+    it('copies navigation into the same tracking session', () => {
+        const navigation = plannedNavigation('saved');
+        const session = Tracking.createSession({
+            now: BASE,
+            id: 'navigation',
+            navigation
+        });
+
+        assert.deepEqual(session.navigation, navigation);
+        assert.notEqual(session.navigation, navigation);
+        assert.equal(session.navigation.route.savedRouteId, 'saved-123');
+    });
+
+    it('migrates a valid version 1 free-tracking session without loss', () => {
+        const current = Tracking.createSession({ now: BASE, id: 'legacy' });
+        current.version = 1;
+        delete current.navigation;
+        current.segments = [[point(55, 37, BASE + 1000)]];
+        current.lastValidPoint = current.segments[0][0];
+        current.lastAcceptedAt = BASE + 1000;
+
+        const migrated = Tracking.validateSession(current);
+
+        assert.equal(migrated.version, 2);
+        assert.equal(migrated.navigation, null);
+        assert.deepEqual(migrated.segments, current.segments);
+    });
+
+    it('drops corrupted navigation without destroying valid GPS data', () => {
+        const current = Tracking.createSession({
+            now: BASE,
+            id: 'corrupt-navigation',
+            navigation: plannedNavigation()
+        });
+        current.segments = [[point(55, 37, BASE + 1000)]];
+        current.lastValidPoint = current.segments[0][0];
+        current.lastAcceptedAt = BASE + 1000;
+        current.navigation.progressM = Infinity;
+
+        const restored = Tracking.validateSession(current);
+
+        assert.ok(restored);
+        assert.equal(restored.navigation, null);
+        assert.deepEqual(restored.segments, current.segments);
+    });
+
     it('creates a new active versioned session', () => {
         const session = Tracking.createSession({ now: BASE, id: 'session-1' });
         assert.equal(session.version, Tracking.SESSION_VERSION);
@@ -242,6 +308,121 @@ describe('tracking session model', () => {
 });
 
 describe('controller lifecycle and persistence', () => {
+    it('starts navigation once under concurrent double start', async () => {
+        const store = fakeStore();
+        const geo = fakeGeo();
+        const wake = fakeWakeLock();
+        const controller = new Tracking.TrackingController({
+            store, geolocation: geo, wakeLock: wake, now: () => BASE
+        });
+        const options = { id: 'navigation', navigation: plannedNavigation() };
+
+        const [first, second] = await Promise.all([
+            controller.start(options),
+            controller.start(options)
+        ]);
+
+        assert.equal(first.id, 'navigation');
+        assert.equal(second.id, 'navigation');
+        assert.ok(first.navigation);
+        assert.equal(geo.watches.size, 1);
+        assert.equal(wake.sentinels.length, 1);
+        assert.equal(store.saves.filter(item => item.id === 'navigation').length, 1);
+    });
+
+    it('updates navigation only for accepted GPS points', async () => {
+        const store = fakeStore();
+        const geo = fakeGeo();
+        let now = BASE;
+        const controller = new Tracking.TrackingController({
+            store, geolocation: geo, now: () => now
+        });
+        await controller.start({
+            id: 'navigation',
+            navigation: plannedNavigation()
+        });
+
+        geo.emit(point(55, 37, now += 1000));
+        await controller.flush();
+        assert.equal(controller.session.navigation.status, 'on_route');
+        const activatedProgress = controller.session.navigation.progressM;
+
+        geo.emit(point(55.0005, 37.0005, now += 20_000));
+        await controller.flush();
+        assert.ok(controller.session.navigation.progressM > activatedProgress);
+        const acceptedProgress = controller.session.navigation.progressM;
+
+        geo.emit(point(55.0007, 37.0007, now += 1000, 500));
+        await controller.flush();
+        assert.equal(controller.session.navigation.progressM, acceptedProgress);
+    });
+
+    it('reports heading only with an accepted GPS position', async () => {
+        const geo = fakeGeo();
+        const positions = [];
+        let now = BASE;
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(),
+            geolocation: geo,
+            now: () => now,
+            onPosition: value => positions.push(value)
+        });
+        await controller.start('heading');
+
+        geo.emit({ ...point(55, 37, now += 1000), heading: 120 });
+        await controller.flush();
+        geo.emit({ ...point(55.0001, 37.0001, now += 1000, 500), heading: 180 });
+        await controller.flush();
+
+        assert.deepEqual(positions, [{ lat: 55, lng: 37, heading: 120 }]);
+    });
+
+    it('pause keeps progress and resume creates a new GPS segment', async () => {
+        const geo = fakeGeo();
+        let now = BASE;
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(), geolocation: geo, now: () => now
+        });
+        await controller.start({
+            id: 'navigation',
+            navigation: plannedNavigation()
+        });
+        geo.emit(point(55, 37, now += 1000));
+        await controller.flush();
+        geo.emit(point(55.0003, 37.0003, now += 10_000));
+        await controller.flush();
+        const progress = controller.session.navigation.progressM;
+
+        await controller.pause();
+        now += 5000;
+        assert.equal(controller.session.navigation.progressM, progress);
+        await controller.resume();
+
+        assert.equal(controller.session.navigation.progressM, progress);
+        assert.equal(controller.session.segments.length, 2);
+        assert.equal(controller.session.segments[1].length, 0);
+    });
+
+    it('restores navigation from the same persisted session as GPS segments', async () => {
+        let saved = Tracking.createSession({
+            now: BASE,
+            id: 'navigation',
+            navigation: plannedNavigation('saved')
+        });
+        saved = accepted(saved, point(55, 37, BASE + 1000));
+        const store = fakeStore(saved);
+        const controller = new Tracking.TrackingController({
+            store, geolocation: fakeGeo(), now: () => BASE + 5000
+        });
+
+        const restored = await controller.restore();
+
+        assert.equal(restored.navigation.route.source, 'saved');
+        assert.equal(restored.navigation.route.savedRouteId, 'saved-123');
+        assert.equal(restored.segments[0].length, 1);
+        assert.deepEqual(store.saves.at(-1).navigation, restored.navigation);
+    });
+
     it('restores an active session as interrupted without losing points', async () => {
         let saved = Tracking.createSession({ now: BASE, id: 's' });
         saved = accepted(saved, point(55, 37, BASE + 1000));
@@ -623,6 +804,58 @@ describe('controller lifecycle and persistence', () => {
         const route = await controller.finish();
         assert.equal(route, null);
         assert.equal(store.clears, 0);
+    });
+
+    it('insufficient finish retains planned navigation and progress', async () => {
+        const store = fakeStore();
+        const controller = new Tracking.TrackingController({
+            store, geolocation: fakeGeo(), now: () => BASE
+        });
+        await controller.start({
+            id: 'navigation',
+            navigation: plannedNavigation()
+        });
+        const navigation = structuredClone(controller.session.navigation);
+
+        assert.equal(await controller.finish(), null);
+        assert.deepEqual(controller.session.navigation, navigation);
+        assert.deepEqual(store.saves.at(-1).navigation, navigation);
+        assert.equal(store.clears, 0);
+    });
+
+    it('keeps recording GPS after planned navigation is completed', async () => {
+        let session = Tracking.createSession({
+            now: BASE,
+            id: 'completed-navigation',
+            navigation: plannedNavigation()
+        });
+        session = accepted(session, point(55, 37, BASE + 1000));
+        session = accepted(session, point(55.0001, 37.0001, BASE + 10_000));
+        const geometry = Navigation.buildCumulativeDistances(
+            session.navigation.route.points
+        );
+        session.navigation.status = 'completed';
+        session.navigation.progressM = geometry.totalM;
+        session.navigation.remainingM = 0;
+        session.navigation.completedAt = BASE + 10_000;
+
+        const geo = fakeGeo();
+        let now = BASE + 20_000;
+        const controller = new Tracking.TrackingController({
+            store: fakeStore(session), geolocation: geo, now: () => now
+        });
+        await controller.restore();
+        await controller.resume();
+        geo.emit(point(55.0002, 37.0002, now += 10_000));
+        await controller.flush();
+        geo.emit(point(55.0003, 37.0003, now += 10_000));
+        await controller.flush();
+
+        assert.equal(controller.session.navigation.status, 'completed');
+        assert.equal(controller.session.navigation.completedAt, BASE + 10_000);
+        assert.equal(Tracking.flattenSegments(controller.session.segments).length, 4);
+        const route = await controller.finish();
+        assert.equal(route.points.length, 4);
     });
 });
 
